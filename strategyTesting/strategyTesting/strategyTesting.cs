@@ -62,6 +62,13 @@ namespace strategyTesting
         [InputParameter("Stop loss (ticks)", 10, 1, 100000, 1, 0)]
         public int StopLossTicks = 40;
 
+        // Used for a fill only when the broker does not report a fee for it (none, or 0).
+        [InputParameter("Micro fee per side ($, when broker fee not reported)", 11, 0, 100, 0.01, 2)]
+        public double MicroFeePerSide = 0.59;
+
+        [InputParameter("Mini fee per side ($, when broker fee not reported)", 12, 0, 100, 0.01, 2)]
+        public double MiniFeePerSide = 1.99;
+
         [InputParameter("Starting Balance", 18)]
         public double StartingBalance { get; set; }
 
@@ -85,6 +92,8 @@ namespace strategyTesting
             public string Name;          // "MICRO" / "MINI"
             public Symbol Symbol;
             public int Qty;
+            public double FeePerSide;    // fallback when the broker reports no fee
+            public int EstimatedFeeFills;
             public Side Side;
             public int Dir => Side == Side.Buy ? 1 : -1;
             public string EntryOrderId;
@@ -313,8 +322,8 @@ namespace strategyTesting
             Side microSide = Direction == 0 ? Side.Buy : Side.Sell;
             Side miniSide = microSide == Side.Buy ? Side.Sell : Side.Buy;
             _legs.Clear();
-            _legs.Add(new Leg { Name = "MICRO", Symbol = MicroSymbol, Qty = MicroQty, Side = microSide });
-            _legs.Add(new Leg { Name = "MINI", Symbol = MiniSymbol, Qty = MiniQty, Side = miniSide });
+            _legs.Add(new Leg { Name = "MICRO", Symbol = MicroSymbol, Qty = MicroQty, Side = microSide, FeePerSide = Math.Max(0, MicroFeePerSide) });
+            _legs.Add(new Leg { Name = "MINI", Symbol = MiniSymbol, Qty = MiniQty, Side = miniSide, FeePerSide = Math.Max(0, MiniFeePerSide) });
             _enteredEt = nowEt;
             _state = TradeState.InTrade;
 
@@ -443,7 +452,13 @@ namespace strategyTesting
                     $"P&L {Fmt(LegGross(l))}{(l.ExitReason.Length > 0 ? " " + l.ExitReason : "")}")) +
                 $". Gross {Fmt(missing ? double.NaN : gross)}, fees {fees:F2}, net {Fmt(net)}, this run {_cumulativePnl:F2}.",
                 StrategyLoggingLevel.Trading);
-            WriteRow(outcome, missing ? "exit fill not seen for a leg; P&L unknown" : "", missing ? double.NaN : gross, fees, net);
+            var notes = new List<string>();
+            foreach (Leg leg in _legs.Where(l => l.OrderFailed))
+                notes.Add($"{leg.Name} {leg.Symbol.Name} entry order failed: {leg.FailNote}");
+            if (missing) notes.Add("exit fill not seen for a leg; P&L unknown");
+            foreach (Leg leg in _legs.Where(l => l.EstimatedFeeFills > 0))
+                notes.Add($"{leg.Name} fee estimated at ${leg.FeePerSide:F2}/side on {leg.EstimatedFeeFills} fill(s)");
+            WriteRow(outcome, string.Join("; ", notes), missing ? double.NaN : gross, fees, net);
         }
 
         private double LegGross(Leg leg)
@@ -494,7 +509,14 @@ namespace strategyTesting
                     return;
                 }
                 double fee = PnlNumber(trade, "Fee");
-                if (!double.IsNaN(fee)) leg.Fees += Math.Abs(fee);
+                if (!double.IsNaN(fee) && Math.Abs(fee) > 1e-9)
+                    leg.Fees += Math.Abs(fee);
+                else
+                {
+                    // Broker did not report a fee for this fill: use the per-side input.
+                    leg.Fees += trade.Quantity * leg.FeePerSide;
+                    leg.EstimatedFeeFills++;
+                }
             }
         }
 
