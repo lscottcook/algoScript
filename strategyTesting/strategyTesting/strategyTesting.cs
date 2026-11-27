@@ -57,7 +57,7 @@ namespace strategyTesting
         public string EndTimeText = "10:15";
 
         [InputParameter("Take profit (ticks)", 9, 1, 100000, 1, 0)]
-        public int TakeProfitTicks = 80;
+        public int TakeProfitTicks = 85;
 
         [InputParameter("Stop loss (ticks)", 10, 1, 100000, 1, 0)]
         public int StopLossTicks = 40;
@@ -104,6 +104,12 @@ namespace strategyTesting
             public double ExitFill => ExitQty > 0 ? ExitNotional / ExitQty : double.NaN;
             public string ExitReason = "";
             public bool BackupClosed;
+            // Excursion from the average entry fill while the leg is open, in ticks (+ = in our favor).
+            // MAE = worst (0 or below), MFE = best (0 or above). NaN until the first entry fill.
+            public double MaeTicks = double.NaN, MfeTicks = double.NaN;
+            public bool IsOpen => EntryQty > 0 && ExitQty < EntryQty - 1e-9;
+            // ET time of the first entry fill and the first exit fill (MinValue = none yet).
+            public DateTime FirstEntryEt = DateTime.MinValue, FirstExitEt = DateTime.MinValue;
         }
 
         private enum TradeState { Idle, InTrade, Closing, Done }
@@ -170,6 +176,11 @@ namespace strategyTesting
 
             Core.Instance.TradeAdded -= OnTradeAdded;
             Core.Instance.TradeAdded += OnTradeAdded;
+            foreach (Symbol s in new[] { MicroSymbol, MiniSymbol })
+            {
+                s.NewLast -= OnNewLast;
+                s.NewLast += OnNewLast;
+            }
 
             _ready = true;
             _timer = new System.Timers.Timer(1000) { AutoReset = true };
@@ -193,6 +204,8 @@ namespace strategyTesting
             if (_ready) FlattenOnStop();
 
             Core.Instance.TradeAdded -= OnTradeAdded;
+            foreach (Symbol s in new[] { MicroSymbol, MiniSymbol })
+                if (s != null) s.NewLast -= OnNewLast;
             Log("Straddle stopped.", StrategyLoggingLevel.Info);
         }
 
@@ -383,6 +396,7 @@ namespace strategyTesting
                 if (leg.EntryQty <= 0 || leg.BackupClosed || !HasPosition(leg.Symbol)) continue;
                 double last = leg.Symbol.Last;
                 if (double.IsNaN(last) || last <= 0) continue;
+                UpdateExcursion(leg, last);   // backup in case a trade print was missed
                 double ticks = (last - leg.EntryFill) * leg.Dir / leg.Symbol.TickSize;
                 if (ticks <= -(StopLossTicks + BackupStopExtraTicks))
                 {
@@ -449,7 +463,10 @@ namespace strategyTesting
 
             Log($"Straddle closed ({outcome}): " + string.Join(", ", _legs.Select(l =>
                     $"{l.Name} {l.Side} {l.Qty} {l.Symbol.Name} in {Fmt(l.EntryFill, "G10")} out {Fmt(l.ExitFill, "G10")} " +
-                    $"P&L {Fmt(LegGross(l))}{(l.ExitReason.Length > 0 ? " " + l.ExitReason : "")}")) +
+                    $"P&L {Fmt(LegGross(l))}{(l.ExitReason.Length > 0 ? " " + l.ExitReason : "")} " +
+                    $"(MAE {Fmt(l.MaeTicks, "F0")}t ${Fmt(ExcursionDollars(l, l.MaeTicks))}, " +
+                    $"MFE {Fmt(l.MfeTicks, "F0")}t ${Fmt(ExcursionDollars(l, l.MfeTicks))}, " +
+                    $"first fill {TimeText(l.FirstEntryEt)}, first exit {TimeText(l.FirstExitEt)})")) +
                 $". Gross {Fmt(missing ? double.NaN : gross)}, fees {fees:F2}, net {Fmt(net)}, this run {_cumulativePnl:F2}.",
                 StrategyLoggingLevel.Trading);
             var notes = new List<string>();
@@ -472,6 +489,38 @@ namespace strategyTesting
         // Orders, positions, executions
         // ------------------------------------------------------------------
 
+        // Every trade print on either symbol: update that leg's MAE / MFE while it is open.
+        private void OnNewLast(Symbol symbol, Last last)
+        {
+            if (_stopping || last == null || last.Price <= 0) return;
+            lock (_sync)
+            {
+                Leg leg = _legs.FirstOrDefault(l => SameSymbol(l.Symbol, symbol));
+                if (leg != null) UpdateExcursion(leg, last.Price);
+            }
+        }
+
+        private static void UpdateExcursion(Leg leg, double price)
+        {
+            if (!leg.IsOpen || double.IsNaN(price) || price <= 0) return;
+            double ticks = (price - leg.EntryFill) * leg.Dir / leg.Symbol.TickSize;
+            leg.MaeTicks = Math.Min(double.IsNaN(leg.MaeTicks) ? 0 : leg.MaeTicks, ticks);
+            leg.MfeTicks = Math.Max(double.IsNaN(leg.MfeTicks) ? 0 : leg.MfeTicks, ticks);
+        }
+
+        // Excursion in dollars for the contracts filled (before fees).
+        private static double ExcursionDollars(Leg leg, double ticks)
+        {
+            return double.IsNaN(ticks) || leg.EntryQty <= 0 ? double.NaN : ticks * TickValue(leg.Symbol) * leg.EntryQty;
+        }
+
+        // The fill's own time in ET; the time it arrived if the broker sent none.
+        private static DateTime FillTimeEt(Trade trade)
+        {
+            DateTime t = trade.DateTime;
+            return ToEastern(t == default ? DateTime.UtcNow : t);
+        }
+
         private void OnTradeAdded(Trade trade)
         {
             if (trade == null || !IsOurAccount(trade.Account) || trade.Price <= 0 || trade.Quantity <= 0) return;
@@ -486,12 +535,16 @@ namespace strategyTesting
                 {
                     leg.EntryQty += trade.Quantity;
                     leg.EntryNotional += trade.Price * trade.Quantity;
+                    if (leg.FirstEntryEt == DateTime.MinValue) leg.FirstEntryEt = FillTimeEt(trade);
+                    UpdateExcursion(leg, trade.Price);
                     Log($"{leg.Name} entry fill: {trade.Side} {trade.Quantity} {leg.Symbol.Name} @ {trade.Price}.", StrategyLoggingLevel.Trading);
                 }
                 else if (trade.Side != leg.Side && leg.ExitQty < leg.EntryQty - 1e-9)
                 {
+                    UpdateExcursion(leg, trade.Price);   // while still open, so the exit price counts
                     leg.ExitQty += trade.Quantity;
                     leg.ExitNotional += trade.Price * trade.Quantity;
+                    if (leg.FirstExitEt == DateTime.MinValue) leg.FirstExitEt = FillTimeEt(trade);
                     if (leg.ExitReason.Length == 0)
                     {
                         double ticks = (trade.Price - leg.EntryFill) * leg.Dir / leg.Symbol.TickSize;
@@ -591,7 +644,9 @@ namespace strategyTesting
 
         private const string CsvHeader =
             "date,outcome,detail,entry_time,micro_symbol,micro_side,micro_qty,micro_entry,micro_exit,micro_exit_reason,micro_pnl," +
-            "mini_symbol,mini_side,mini_qty,mini_entry,mini_exit,mini_exit_reason,mini_pnl,gross_pnl,fees,net_pnl,run_pnl_after";
+            "micro_mae_ticks,micro_mfe_ticks,micro_mae,micro_mfe,micro_entry_time,micro_exit_time," +
+            "mini_symbol,mini_side,mini_qty,mini_entry,mini_exit,mini_exit_reason,mini_pnl," +
+            "mini_mae_ticks,mini_mfe_ticks,mini_mae,mini_mfe,mini_entry_time,mini_exit_time,gross_pnl,fees,net_pnl,run_pnl_after";
 
         private void WriteRow(string outcome, string detail, double gross = double.NaN, double fees = double.NaN, double net = double.NaN)
         {
@@ -613,6 +668,12 @@ namespace strategyTesting
                 v.Add(Csv(l?.ExitFill, "G10"));
                 v.Add(l?.ExitReason ?? "");
                 v.Add(Csv(l == null ? (double?)null : LegGross(l)));
+                v.Add(Csv(l?.MaeTicks, "F1"));
+                v.Add(Csv(l?.MfeTicks, "F1"));
+                v.Add(Csv(l == null ? (double?)null : ExcursionDollars(l, l.MaeTicks)));
+                v.Add(Csv(l == null ? (double?)null : ExcursionDollars(l, l.MfeTicks)));
+                v.Add(l == null || l.FirstEntryEt == DateTime.MinValue ? "" : TimeText(l.FirstEntryEt));
+                v.Add(l == null || l.FirstExitEt == DateTime.MinValue ? "" : TimeText(l.FirstExitEt));
             }
             v.Add(Csv(gross));
             v.Add(Csv(fees));
@@ -658,6 +719,11 @@ namespace strategyTesting
         private static string CsvText(string text)
         {
             return string.IsNullOrEmpty(text) ? "" : "\"" + text.Replace("\"", "\"\"") + "\"";
+        }
+
+        private static string TimeText(DateTime et)
+        {
+            return et == DateTime.MinValue ? "n/a" : et.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
         }
 
         private static string Fmt(double value, string format = "F2")
