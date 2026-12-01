@@ -10,7 +10,8 @@ namespace strategyTesting
 {
     /// <summary>
     /// Micro / mini straddle in up to two daily windows (ET, Monday-Friday):
-    ///   - OVERNIGHT: enter 02:00, close everything 04:00 (inputs; blank start = off)
+    ///   - OVERNIGHT: enter 01:00, again at 02:00 if the first is closed, close everything 04:00
+    ///                (inputs; blank start = off)
     ///   - MORNING:   enter 09:30, again at 10:00 if the first is closed, close everything 10:30
     ///
     /// At each entry time two market orders go in at once on different
@@ -68,22 +69,26 @@ namespace strategyTesting
 
         // Overnight straddle: same settings, its own start and close-everything time. Blank start = off.
         [InputParameter("Overnight start time (ET, HH:mm, blank = off)", 10)]
-        public string OvernightStartText = "02:00";
+        public string OvernightStartText = "01:00";
 
-        [InputParameter("Overnight end time - close everything (ET, HH:mm)", 11)]
+        // Second overnight straddle, only if the first overnight one is already closed. Blank = off.
+        [InputParameter("Overnight second entry time if first is closed (ET, HH:mm, blank = off)", 11)]
+        public string OvernightSecondEntryText = "02:00";
+
+        [InputParameter("Overnight end time - close everything (ET, HH:mm)", 12)]
         public string OvernightEndText = "04:00";
 
-        [InputParameter("Take profit (ticks)", 12, 1, 100000, 1, 0)]
+        [InputParameter("Take profit (ticks)", 13, 1, 100000, 1, 0)]
         public int TakeProfitTicks = 85;
 
-        [InputParameter("Stop loss (ticks)", 13, 1, 100000, 1, 0)]
+        [InputParameter("Stop loss (ticks)", 14, 1, 100000, 1, 0)]
         public int StopLossTicks = 40;
 
         // Used for a fill only when the broker does not report a fee for it (none, or 0).
-        [InputParameter("Micro fee per side ($, when broker fee not reported)", 14, 0, 100, 0.01, 2)]
+        [InputParameter("Micro fee per side ($, when broker fee not reported)", 15, 0, 100, 0.01, 2)]
         public double MicroFeePerSide = 0.59;
 
-        [InputParameter("Mini fee per side ($, when broker fee not reported)", 15, 0, 100, 0.01, 2)]
+        [InputParameter("Mini fee per side ($, when broker fee not reported)", 16, 0, 100, 0.01, 2)]
         public double MiniFeePerSide = 1.99;
 
         [InputParameter("Starting Balance", 18)]
@@ -164,7 +169,7 @@ namespace strategyTesting
             Name = "strategyTesting";
             Description = "Straddle: at the start time buy one symbol and sell the other (default 10 micro vs 1 mini), " +
                           "each with its own TP/SL in ticks; everything is closed at the window's end time. " +
-                          "Windows: overnight 02:00-04:00 ET and morning 09:30-10:30 ET (re-entry at 10:00 if flat).";
+                          "Windows: overnight 01:00-04:00 ET (re-entry at 02:00 if flat) and morning 09:30-10:30 ET (re-entry at 10:00 if flat).";
         }
 
         // ------------------------------------------------------------------
@@ -199,7 +204,14 @@ namespace strategyTesting
                 if (!TryParseTime(OvernightEndText, out TimeSpan oEnd)) { Log($"Overnight end time '{OvernightEndText}' is not HH:mm or HH:mm:ss.", StrategyLoggingLevel.Error); return; }
                 if (oEnd <= oStart) { Log("Overnight end time must be after the overnight start time (same ET day).", StrategyLoggingLevel.Error); return; }
                 if (oStart < end && start < oEnd) { Log("Overnight window overlaps the morning window.", StrategyLoggingLevel.Error); return; }
-                _windows.Add(new Window { Name = "OVERNIGHT", Start = oStart, End = oEnd });
+                TimeSpan? oSecondTime = null;
+                if (!string.IsNullOrWhiteSpace(OvernightSecondEntryText))
+                {
+                    if (!TryParseTime(OvernightSecondEntryText, out TimeSpan oSecond)) { Log($"Overnight second entry time '{OvernightSecondEntryText}' is not HH:mm or HH:mm:ss.", StrategyLoggingLevel.Error); return; }
+                    if (oSecond <= oStart || oSecond >= oEnd) { Log("Overnight second entry time must be after the overnight start time and before the overnight end time.", StrategyLoggingLevel.Error); return; }
+                    oSecondTime = oSecond;
+                }
+                _windows.Add(new Window { Name = "OVERNIGHT", Start = oStart, End = oEnd, Second = oSecondTime });
             }
             _windows.Sort((a, b) => a.Start.CompareTo(b.Start));
 
