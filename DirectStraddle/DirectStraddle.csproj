@@ -1,23 +1,26 @@
 ﻿<?xml version="1.0" encoding="utf-8"?>
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net8.0</TargetFramework>
+    <TargetFramework>net10.0</TargetFramework>
     <LangVersion>latest</LangVersion>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <Platforms>AnyCPU</Platforms>
     <AlgoType>Strategy</AlgoType>
     <AssemblyName>DirectStraddle</AssemblyName>
     <RootNamespace>DirectStraddle</RootNamespace>
+    <StartAction>Program</StartAction>
+    <StartProgram>C:\Quantower\TradingPlatform\v1.147.14\Console.StarterNew.exe</StartProgram>
+    <StartArguments>--address 127.0.0.1 --port 54339</StartArguments>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|AnyCPU'">
-    <OutputPath>C:\Quantower\TradingPlatform\v1.145.13\..\..\Settings\Scripts\Strategies\DirectStraddle</OutputPath>
+    <OutputPath>C:\Quantower\TradingPlatform\v1.147.14\..\..\Settings\Scripts\Strategies\DirectStraddle</OutputPath>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|AnyCPU'">
-    <OutputPath>C:\Quantower\TradingPlatform\v1.145.13\..\..\Settings\Scripts\Strategies\DirectStraddle</OutputPath>
+    <OutputPath>C:\Quantower\TradingPlatform\v1.147.14\..\..\Settings\Scripts\Strategies\DirectStraddle</OutputPath>
   </PropertyGroup>
   <ItemGroup>
     <Reference Include="TradingPlatform.BusinessLayer">
-      <HintPath>C:\Quantower\TradingPlatform\v1.145.13\bin\TradingPlatform.BusinessLayer.dll</HintPath>
+      <HintPath>C:\Quantower\TradingPlatform\v1.147.14\bin\TradingPlatform.BusinessLayer.dll</HintPath>
       <Private>False</Private>
     </Reference>
   </ItemGroup>
