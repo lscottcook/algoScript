@@ -9,7 +9,8 @@ using TradingPlatform.BusinessLayer;
 namespace DirectStraddle
 {
     /// <summary>
-    /// Micro / mini straddle, opened immediately when the strategy is started.
+    /// Micro / mini straddle, opened immediately when the strategy is started, or at an optional
+    /// open time (ET, today) if one is set.
     ///
     /// On Start two market orders go in at once on different symbols, so the account does not
     /// net them together:
@@ -60,10 +61,16 @@ namespace DirectStraddle
         [InputParameter("Stop loss (ticks)", 8, 1, 100000, 1, 0)]
         public int StopLossTicks = 40;
 
-        [InputParameter("Use close time (off = close by TP / SL / Stop only)", 9)]
+        [InputParameter("Use open time (off = open immediately on Start)", 9)]
+        public bool UseOpenTime = false;
+
+        [InputParameter("Open time - open the straddle (ET, HH:mm or HH:mm:ss)", 10)]
+        public string OpenTimeText = "09:30";
+
+        [InputParameter("Use close time (off = close by TP / SL / Stop only)", 11)]
         public bool UseCloseTime = false;
 
-        [InputParameter("Close time - close everything (ET, HH:mm or HH:mm:ss)", 10)]
+        [InputParameter("Close time - close everything (ET, HH:mm or HH:mm:ss)", 12)]
         public string CloseTimeText = "10:15";
 
         [InputParameter("Starting Balance", 18)]
@@ -106,6 +113,7 @@ namespace DirectStraddle
 
         private readonly object _sync = new object();
         private bool _stopping, _ready;
+        private DateTime _openAtEt = DateTime.MinValue;    // MinValue = open immediately on Start
         private DateTime _closeAtEt = DateTime.MinValue;   // MinValue = no close time
         private TradeState _state = TradeState.Idle;
         private DateTime _enteredEt, _closingStartUtc, _lastCloseRequestUtc = DateTime.MinValue;
@@ -136,6 +144,23 @@ namespace DirectStraddle
             if (TakeProfitTicks < 1 || StopLossTicks < 1) { Log("Take profit and stop loss must be at least 1 tick.", StrategyLoggingLevel.Error); return; }
 
             DateTime runEt = ToEastern(DateTime.UtcNow);
+            _openAtEt = DateTime.MinValue;
+            if (UseOpenTime)
+            {
+                if (!TryParseTime(OpenTimeText, out TimeSpan openTod))
+                {
+                    Log($"Open time '{OpenTimeText}' is not HH:mm or HH:mm:ss (24-hour, ET).", StrategyLoggingLevel.Error);
+                    return;
+                }
+                _openAtEt = runEt.Date + openTod;
+                if (_openAtEt <= runEt)
+                {
+                    Log($"Open time {_openAtEt:HH:mm:ss} ET has already passed (now {runEt:HH:mm:ss} ET): no straddle opened.",
+                        StrategyLoggingLevel.Error);
+                    return;
+                }
+            }
+
             _closeAtEt = DateTime.MinValue;
             if (UseCloseTime)
             {
@@ -148,6 +173,12 @@ namespace DirectStraddle
                 if (_closeAtEt <= runEt)
                 {
                     Log($"Close time {_closeAtEt:HH:mm:ss} ET has already passed (now {runEt:HH:mm:ss} ET): no straddle opened.",
+                        StrategyLoggingLevel.Error);
+                    return;
+                }
+                if (_openAtEt != DateTime.MinValue && _closeAtEt <= _openAtEt)
+                {
+                    Log($"Close time {_closeAtEt:HH:mm:ss} ET must be after open time {_openAtEt:HH:mm:ss} ET.",
                         StrategyLoggingLevel.Error);
                     return;
                 }
@@ -172,7 +203,8 @@ namespace DirectStraddle
             Core.Instance.TradeAdded += OnTradeAdded;
 
             Log($"DirectStraddle started. {(Direction == 0 ? "BUY" : "SELL")} {MicroQty} {MicroSymbol.Name} / " +
-                $"{(Direction == 0 ? "SELL" : "BUY")} {MiniQty} {MiniSymbol.Name} NOW, " +
+                $"{(Direction == 0 ? "SELL" : "BUY")} {MiniQty} {MiniSymbol.Name} " +
+                $"{(_openAtEt != DateTime.MinValue ? $"at {_openAtEt:HH:mm:ss} ET" : "NOW")}, " +
                 $"TP {TakeProfitTicks} ticks, SL {StopLossTicks} ticks, " +
                 $"close {(_closeAtEt != DateTime.MinValue ? $"everything at {_closeAtEt:HH:mm:ss} ET" : "by TP / SL / Stop only")}. " +
                 $"Tick value: {MicroSymbol.Name} ${TickValue(MicroSymbol):F2}, {MiniSymbol.Name} ${TickValue(MiniSymbol):F2}. Log: {_csvPath}.",
@@ -184,7 +216,8 @@ namespace DirectStraddle
                 _legs.Clear();
                 _skipNote = "";
                 _ready = true;
-                Enter(ToEastern(DateTime.UtcNow));
+                if (_openAtEt == DateTime.MinValue) Enter(ToEastern(DateTime.UtcNow));
+                else Log($"Waiting to open the straddle at {_openAtEt:HH:mm:ss} ET.", StrategyLoggingLevel.Info);
             }
 
             _timer = new System.Timers.Timer(1000) { AutoReset = true };
@@ -275,6 +308,11 @@ namespace DirectStraddle
             DateTime nowEt = ToEastern(nowUtc);
             switch (_state)
             {
+                case TradeState.Idle:
+                    // Waiting for the open time (Idle only lasts past OnRun when an open time is set).
+                    if (_openAtEt != DateTime.MinValue && nowEt >= _openAtEt) Enter(nowEt);
+                    return;
+
                 case TradeState.InTrade:
                     if (_closeAtEt != DateTime.MinValue && nowEt >= _closeAtEt)
                     {
