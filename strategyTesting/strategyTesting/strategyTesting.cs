@@ -99,6 +99,10 @@ namespace strategyTesting
         private const int BackupStopExtraTicks = 4;
         private const int CloseRetrySeconds = 5;
         private const int StopFlattenWaitSeconds = 5;
+        // The broker does not always report every exit fill (seen 2026-12-01: account flat, 3 of 10
+        // MNQ exits never reported). After this long, flat with no working orders counts as closed.
+        private const int EntrySettleSeconds = 5;
+        private const int FlatConfirmSeconds = 3;
 
         // ------------------------------------------------------------------
         // Types / state
@@ -148,6 +152,7 @@ namespace strategyTesting
         private TradeState _state = TradeState.Idle;
         private DateTime _dayEt = DateTime.MinValue;
         private DateTime _enteredEt, _closingStartUtc, _lastCloseRequestUtc = DateTime.MinValue;
+        private DateTime _enteredUtc, _flatSinceUtc = DateTime.MinValue;
         private string _skipNote = "";
         private readonly List<Leg> _legs = new List<Leg>();
         private double _cumulativePnl;
@@ -334,12 +339,12 @@ namespace strategyTesting
                         BeginClosing("END_TIME", $"{_active.Name} end time {_active.End:hh\\:mm\\:ss}", nowUtc);
                         return;
                     }
-                    SkipEntriesDue(tod);
+                    SkipEntriesDue(nowEt);
                     ManageInTrade(nowUtc);
                     return;
 
                 case TradeState.Closing:
-                    SkipEntriesDue(tod);
+                    SkipEntriesDue(nowEt);
                     ManageClosing(nowUtc);
                     return;
 
@@ -360,16 +365,22 @@ namespace strategyTesting
                 {
                     w.FirstHandled = true;
                     if (tod >= w.End || tod > w.Start + EntryLateLimit)
-                        Log($"{w.Name} start time {w.Start:hh\\:mm\\:ss} already passed today; no {w.Name} straddle at that time.",
-                            StrategyLoggingLevel.Info);
+                    {
+                        string why = $"strategy was not running at the {w.Start:hh\\:mm\\:ss} start time";
+                        Log($"{w.Name} straddle MISSED: {why}.", StrategyLoggingLevel.Info);
+                        WriteSkipRow(w, "MISSED", why, nowEt);
+                    }
                     else { Enter(nowEt, w); return; }
                 }
                 if (w.Second.HasValue && !w.SecondHandled && tod >= w.Second.Value)
                 {
                     w.SecondHandled = true;
                     if (tod >= w.End || tod > w.Second.Value + EntryLateLimit)
-                        Log($"{w.Name} second entry time {w.Second.Value:hh\\:mm\\:ss} already passed today; no second straddle.",
-                            StrategyLoggingLevel.Info);
+                    {
+                        string why = $"strategy was not running at the {w.Second.Value:hh\\:mm\\:ss} second entry time";
+                        Log($"{w.Name} second straddle MISSED: {why}.", StrategyLoggingLevel.Info);
+                        WriteSkipRow(w, "MISSED", why, nowEt);
+                    }
                     else
                     {
                         Log($"{w.Name} second entry time {w.Second.Value:hh\\:mm\\:ss}: previous straddle is closed, opening a new straddle.",
@@ -382,23 +393,33 @@ namespace strategyTesting
         }
 
         // A straddle is still open when an entry time arrives: that entry is skipped for today.
-        private void SkipEntriesDue(TimeSpan tod)
+        private void SkipEntriesDue(DateTime nowEt)
         {
+            TimeSpan tod = nowEt.TimeOfDay;
             foreach (Window w in _windows)
             {
-                if (!w.FirstHandled && tod >= w.Start)
-                {
-                    w.FirstHandled = true;
-                    Log($"{w.Name} start time {w.Start:hh\\:mm\\:ss}: previous straddle is still open; entry skipped today.",
-                        StrategyLoggingLevel.Info);
-                }
-                if (w.Second.HasValue && !w.SecondHandled && tod >= w.Second.Value)
-                {
-                    w.SecondHandled = true;
-                    Log($"{w.Name} second entry time {w.Second.Value:hh\\:mm\\:ss}: previous straddle is still open; no second straddle today.",
-                        StrategyLoggingLevel.Info);
-                }
+                bool first = !w.FirstHandled && tod >= w.Start;
+                bool second = w.Second.HasValue && !w.SecondHandled && tod >= w.Second.Value;
+                if (!first && !second) continue;
+                if (first) w.FirstHandled = true;
+                if (second) w.SecondHandled = true;
+                string why = $"{_active?.Name} straddle entered at {_enteredEt:HH:mm:ss} still open " + OpenLegsText();
+                Log($"{w.Name} {(second ? "second " : "")}straddle SKIPPED at {nowEt:HH:mm:ss}: {why}.", StrategyLoggingLevel.Info);
+                WriteSkipRow(w, "SKIPPED", why, nowEt);
             }
+        }
+
+        // What the strategy believes is still open, e.g. "(MICRO 3 of 10 open; account position MNQZ6 3)".
+        private string OpenLegsText()
+        {
+            bool inTrade = _state == TradeState.InTrade || _state == TradeState.Closing;
+            var parts = _legs.Where(l => inTrade && l.IsOpen).Select(l => $"{l.Name} {l.EntryQty - l.ExitQty:G} of {l.EntryQty:G} open").ToList();
+            var positions = Core.Instance.Positions.Where(p => IsOurAccount(p.Account) && IsOurSymbol(p.Symbol))
+                .Select(p => $"{p.Symbol?.Name} {p.Side} {p.Quantity:G}").ToList();
+            parts.Add(positions.Count == 0 ? "account flat" : "account position " + string.Join(", ", positions));
+            if (Core.Instance.Orders.Any(o => IsOurAccount(o.Account) && IsOurSymbol(o.Symbol) && IsWorking(o)))
+                parts.Add("working orders exist");
+            return "(" + string.Join("; ", parts) + ")";
         }
 
         private void RollDayIfNeeded(DateTime nowEt)
@@ -428,9 +449,11 @@ namespace strategyTesting
                 _state = TradeState.Done;
                 _skipNote = block;
                 Log($"{window.Name} straddle SKIPPED at {nowEt:HH:mm:ss}: {block}.", StrategyLoggingLevel.Error);
-                WriteRow("SKIPPED", block);
+                WriteSkipRow(window, "SKIPPED", block + " " + OpenLegsText(), nowEt);
                 return;
             }
+            _enteredUtc = DateTime.UtcNow;
+            _flatSinceUtc = DateTime.MinValue;
 
             Side microSide = Direction == 0 ? Side.Buy : Side.Sell;
             Side miniSide = microSide == Side.Buy ? Side.Sell : Side.Buy;
@@ -508,10 +531,25 @@ namespace strategyTesting
                 }
             }
 
-            // Both legs filled and both flat (TP/SL hit on each): done for the day.
-            if (_legs.All(l => l.OrderFailed || (l.EntryQty >= l.Qty - 1e-9 && l.ExitQty >= l.EntryQty - 1e-9))
-                && !AnyPositionsOrWorkingOrders())
+            // Both legs filled and both flat (TP/SL hit on each): straddle done.
+            if (AnyPositionsOrWorkingOrders()) { _flatSinceUtc = DateTime.MinValue; return; }
+            if (_legs.All(l => l.OrderFailed || (l.EntryQty >= l.Qty - 1e-9 && l.ExitQty >= l.EntryQty - 1e-9)))
+            {
                 FinishDay("BRACKETS");
+                return;
+            }
+
+            // The account is flat with no working orders, but not every fill was reported by the broker.
+            // Trust the account: once it has stayed flat for a few seconds, the straddle is closed.
+            if (_flatSinceUtc == DateTime.MinValue) _flatSinceUtc = nowUtc;
+            if ((nowUtc - _enteredUtc).TotalSeconds >= EntrySettleSeconds
+                && (nowUtc - _flatSinceUtc).TotalSeconds >= FlatConfirmSeconds)
+            {
+                Log("Account is flat on both symbols with no working orders, but the broker did not report every fill: " +
+                    string.Join(", ", _legs.Select(l => $"{l.Name} entries {l.EntryQty:G}/{l.Qty}, exits {l.ExitQty:G}/{l.EntryQty:G}")) +
+                    ". Treating the straddle as closed.", StrategyLoggingLevel.Error);
+                FinishDay("BRACKETS");
+            }
         }
 
         // ------------------------------------------------------------------
@@ -572,6 +610,9 @@ namespace strategyTesting
             foreach (Leg leg in _legs.Where(l => l.OrderFailed))
                 notes.Add($"{leg.Name} {leg.Symbol.Name} entry order failed: {leg.FailNote}");
             if (missing) notes.Add("exit fill not seen for a leg; P&L unknown");
+            foreach (Leg leg in _legs.Where(l => l.EntryQty > 0 && l.ExitQty > 0 && l.ExitQty < l.EntryQty - 1e-9))
+                notes.Add($"{leg.Name}: broker reported exits for only {leg.ExitQty:G} of {leg.EntryQty:G} contracts " +
+                          "(account was flat); P&L covers the reported contracts only");
             foreach (Leg leg in _legs.Where(l => l.EstimatedFeeFills > 0))
                 notes.Add($"{leg.Name} fee estimated at ${leg.FeePerSide:F2}/side on {leg.EstimatedFeeFills} fill(s)");
             WriteRow(outcome, string.Join("; ", notes), missing ? double.NaN : gross, fees, net);
@@ -594,6 +635,7 @@ namespace strategyTesting
             if (_stopping || last == null || last.Price <= 0) return;
             lock (_sync)
             {
+                if (_state != TradeState.InTrade && _state != TradeState.Closing) return;
                 Leg leg = _legs.FirstOrDefault(l => SameSymbol(l.Symbol, symbol));
                 if (leg != null) UpdateExcursion(leg, last.Price);
             }
@@ -644,14 +686,15 @@ namespace strategyTesting
                     leg.ExitQty += trade.Quantity;
                     leg.ExitNotional += trade.Price * trade.Quantity;
                     if (leg.FirstExitEt == DateTime.MinValue) leg.FirstExitEt = FillTimeEt(trade);
-                    if (leg.ExitReason.Length == 0)
-                    {
-                        double ticks = (trade.Price - leg.EntryFill) * leg.Dir / leg.Symbol.TickSize;
-                        leg.ExitReason = _state == TradeState.Closing ? _skipNote
-                            : ticks >= TakeProfitTicks - 1 ? "TAKE_PROFIT"
-                            : ticks <= -(StopLossTicks - 1) ? "STOP_LOSS" : "CLOSED";
-                    }
-                    Log($"{leg.Name} exit fill ({leg.ExitReason}): {trade.Side} {trade.Quantity} {leg.Symbol.Name} @ {trade.Price}.",
+                    // Reason per fill: a leg can exit partly at the stop and partly at the target.
+                    double ticks = (trade.Price - leg.EntryFill) * leg.Dir / leg.Symbol.TickSize;
+                    string reason = _state == TradeState.Closing ? _skipNote
+                        : leg.BackupClosed ? "BACKUP_STOP"
+                        : ticks >= TakeProfitTicks - 1 ? "TAKE_PROFIT"
+                        : ticks <= -(StopLossTicks - 1) ? "STOP_LOSS" : "CLOSED";
+                    if (leg.ExitReason.Length == 0) leg.ExitReason = reason;
+                    else if (!leg.ExitReason.Split('+').Contains(reason)) leg.ExitReason += "+" + reason;
+                    Log($"{leg.Name} exit fill ({reason}): {trade.Side} {trade.Quantity} {leg.Symbol.Name} @ {trade.Price}.",
                         StrategyLoggingLevel.Trading);
                 }
                 else
@@ -779,7 +822,28 @@ namespace strategyTesting
             v.Add(Csv(fees));
             v.Add(Csv(net));
             v.Add(Csv(_cumulativePnl));
-            string row = string.Join(",", v);
+            AppendCsv(v);
+        }
+
+        // A row for an entry time that did not produce a straddle: no leg data, just the reason.
+        private void WriteSkipRow(Window window, string outcome, string detail, DateTime nowEt)
+        {
+            var v = new List<string>
+            {
+                _dayEt.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                window.Name,
+                outcome,
+                CsvText(detail),
+                nowEt.ToString("HH:mm:ss", CultureInfo.InvariantCulture)
+            };
+            v.AddRange(Enumerable.Repeat("", 2 * 13 + 3));   // 13 columns per leg, then gross / fees / net
+            v.Add(Csv(_cumulativePnl));
+            AppendCsv(v);
+        }
+
+        private void AppendCsv(List<string> values)
+        {
+            string row = string.Join(",", values);
             try { File.AppendAllText(_csvPath, row + Environment.NewLine); }
             catch (Exception ex) { Log("CSV write failed: " + ex.Message + " | row: " + row, StrategyLoggingLevel.Error); }
         }
