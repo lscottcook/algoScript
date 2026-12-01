@@ -9,9 +9,11 @@ using TradingPlatform.BusinessLayer;
 namespace strategyTesting
 {
     /// <summary>
-    /// Micro / mini straddle, one per trading day (ET).
+    /// Micro / mini straddle in up to two daily windows (ET, Monday-Friday):
+    ///   - OVERNIGHT: enter 02:00, close everything 04:00 (inputs; blank start = off)
+    ///   - MORNING:   enter 09:30, again at 10:00 if the first is closed, close everything 10:30
     ///
-    /// At the start time (input, default 09:30 ET) two market orders go in at once on different
+    /// At each entry time two market orders go in at once on different
     /// symbols, so the account does not net them together:
     ///   - the micro leg (default 10 contracts, e.g. MNQ) on the chosen side, and
     ///   - the mini leg  (default 1 contract,  e.g. NQ)  on the opposite side.
@@ -19,12 +21,16 @@ namespace strategyTesting
     /// defaults TP 80 / SL 40). When price runs one way, the losing leg stops out and the winning
     /// leg keeps going to its target.
     ///
-    /// At the end time (input, default 10:15 ET) any working orders on the two symbols are
+    /// At the window's end time any working orders on the two symbols are
     /// cancelled and anything still open is closed at market. Stopping the strategy does the same.
     /// Backup: if a leg is past its stop loss by BackupStopExtraTicks (bracket missing or not
     /// filled), the strategy closes that leg at market itself.
     ///
-    /// Log: Downloads\Straddle_trades.csv, one row per day traded. Nothing is saved between runs.
+    /// Second entry (input, default 10:00 ET): if the first straddle is already fully closed at
+    /// that moment, a new straddle with the same settings is opened. If the first is still open
+    /// then, there is no second straddle that day.
+    ///
+    /// Log: Downloads\Straddle_trades.csv, one row per straddle. Nothing is saved between runs.
     /// </summary>
     public class strategyTesting : Strategy, ICurrentAccount
     {
@@ -53,20 +59,31 @@ namespace strategyTesting
         [InputParameter("Start time (ET, HH:mm or HH:mm:ss)", 7)]
         public string StartTimeText = "09:30";
 
-        [InputParameter("End time - close everything (ET, HH:mm or HH:mm:ss)", 8)]
-        public string EndTimeText = "10:15";
+        // A second straddle opens at this time only if the first one is already closed. Blank = off.
+        [InputParameter("Second entry time if first is closed (ET, HH:mm, blank = off)", 8)]
+        public string SecondEntryTimeText = "10:00";
 
-        [InputParameter("Take profit (ticks)", 9, 1, 100000, 1, 0)]
+        [InputParameter("End time - close everything (ET, HH:mm or HH:mm:ss)", 9)]
+        public string EndTimeText = "10:30";
+
+        // Overnight straddle: same settings, its own start and close-everything time. Blank start = off.
+        [InputParameter("Overnight start time (ET, HH:mm, blank = off)", 10)]
+        public string OvernightStartText = "02:00";
+
+        [InputParameter("Overnight end time - close everything (ET, HH:mm)", 11)]
+        public string OvernightEndText = "04:00";
+
+        [InputParameter("Take profit (ticks)", 12, 1, 100000, 1, 0)]
         public int TakeProfitTicks = 85;
 
-        [InputParameter("Stop loss (ticks)", 10, 1, 100000, 1, 0)]
+        [InputParameter("Stop loss (ticks)", 13, 1, 100000, 1, 0)]
         public int StopLossTicks = 40;
 
         // Used for a fill only when the broker does not report a fee for it (none, or 0).
-        [InputParameter("Micro fee per side ($, when broker fee not reported)", 11, 0, 100, 0.01, 2)]
+        [InputParameter("Micro fee per side ($, when broker fee not reported)", 14, 0, 100, 0.01, 2)]
         public double MicroFeePerSide = 0.59;
 
-        [InputParameter("Mini fee per side ($, when broker fee not reported)", 12, 0, 100, 0.01, 2)]
+        [InputParameter("Mini fee per side ($, when broker fee not reported)", 15, 0, 100, 0.01, 2)]
         public double MiniFeePerSide = 1.99;
 
         [InputParameter("Starting Balance", 18)]
@@ -114,9 +131,20 @@ namespace strategyTesting
 
         private enum TradeState { Idle, InTrade, Closing, Done }
 
+        // A daily trading window: straddle at Start (and optionally again at Second if the
+        // previous one is closed), everything closed at End.
+        private sealed class Window
+        {
+            public string Name;              // "OVERNIGHT" / "MORNING"
+            public TimeSpan Start, End;
+            public TimeSpan? Second;
+            public bool FirstHandled, SecondHandled;   // entry time reached today (entered or skipped)
+        }
+
         private readonly object _sync = new object();
         private bool _stopping, _ready;
-        private TimeSpan _startTime, _endTime;
+        private readonly List<Window> _windows = new List<Window>();
+        private Window _active;   // window of the current / last straddle
         private TradeState _state = TradeState.Idle;
         private DateTime _dayEt = DateTime.MinValue;
         private DateTime _enteredEt, _closingStartUtc, _lastCloseRequestUtc = DateTime.MinValue;
@@ -130,7 +158,8 @@ namespace strategyTesting
         {
             Name = "strategyTesting";
             Description = "Straddle: at the start time buy one symbol and sell the other (default 10 micro vs 1 mini), " +
-                          "each with its own TP/SL in ticks; everything is closed at the end time.";
+                          "each with its own TP/SL in ticks; everything is closed at the window's end time. " +
+                          "Windows: overnight 02:00-04:00 ET and morning 09:30-10:30 ET (re-entry at 10:00 if flat).";
         }
 
         // ------------------------------------------------------------------
@@ -146,9 +175,28 @@ namespace strategyTesting
             if (MicroSymbol == null || MiniSymbol == null) { Log("Micro and mini symbols must be selected.", StrategyLoggingLevel.Error); return; }
             if (MicroQty < 1 || MiniQty < 1) { Log("Quantities must be at least 1.", StrategyLoggingLevel.Error); return; }
             if (TakeProfitTicks < 1 || StopLossTicks < 1) { Log("Take profit and stop loss must be at least 1 tick.", StrategyLoggingLevel.Error); return; }
-            if (!TryParseTime(StartTimeText, out _startTime)) { Log($"Start time '{StartTimeText}' is not HH:mm or HH:mm:ss.", StrategyLoggingLevel.Error); return; }
-            if (!TryParseTime(EndTimeText, out _endTime)) { Log($"End time '{EndTimeText}' is not HH:mm or HH:mm:ss.", StrategyLoggingLevel.Error); return; }
-            if (_endTime <= _startTime) { Log("End time must be after the start time.", StrategyLoggingLevel.Error); return; }
+            _windows.Clear();
+            if (!TryParseTime(StartTimeText, out TimeSpan start)) { Log($"Start time '{StartTimeText}' is not HH:mm or HH:mm:ss.", StrategyLoggingLevel.Error); return; }
+            if (!TryParseTime(EndTimeText, out TimeSpan end)) { Log($"End time '{EndTimeText}' is not HH:mm or HH:mm:ss.", StrategyLoggingLevel.Error); return; }
+            if (end <= start) { Log("End time must be after the start time.", StrategyLoggingLevel.Error); return; }
+            TimeSpan? secondTime = null;
+            if (!string.IsNullOrWhiteSpace(SecondEntryTimeText))
+            {
+                if (!TryParseTime(SecondEntryTimeText, out TimeSpan second)) { Log($"Second entry time '{SecondEntryTimeText}' is not HH:mm or HH:mm:ss.", StrategyLoggingLevel.Error); return; }
+                if (second <= start || second >= end) { Log("Second entry time must be after the start time and before the end time.", StrategyLoggingLevel.Error); return; }
+                secondTime = second;
+            }
+            _windows.Add(new Window { Name = "MORNING", Start = start, End = end, Second = secondTime });
+
+            if (!string.IsNullOrWhiteSpace(OvernightStartText))
+            {
+                if (!TryParseTime(OvernightStartText, out TimeSpan oStart)) { Log($"Overnight start time '{OvernightStartText}' is not HH:mm or HH:mm:ss.", StrategyLoggingLevel.Error); return; }
+                if (!TryParseTime(OvernightEndText, out TimeSpan oEnd)) { Log($"Overnight end time '{OvernightEndText}' is not HH:mm or HH:mm:ss.", StrategyLoggingLevel.Error); return; }
+                if (oEnd <= oStart) { Log("Overnight end time must be after the overnight start time (same ET day).", StrategyLoggingLevel.Error); return; }
+                if (oStart < end && start < oEnd) { Log("Overnight window overlaps the morning window.", StrategyLoggingLevel.Error); return; }
+                _windows.Add(new Window { Name = "OVERNIGHT", Start = oStart, End = oEnd });
+            }
+            _windows.Sort((a, b) => a.Start.CompareTo(b.Start));
 
             Symbol micro = Core.GetSymbol(MicroSymbol.CreateInfo());
             Symbol mini = Core.GetSymbol(MiniSymbol.CreateInfo());
@@ -188,8 +236,11 @@ namespace strategyTesting
             _timer.Start();
 
             Log($"Straddle started. {(Direction == 0 ? "BUY" : "SELL")} {MicroQty} {MicroSymbol.Name} / " +
-                $"{(Direction == 0 ? "SELL" : "BUY")} {MiniQty} {MiniSymbol.Name} at {_startTime:hh\\:mm\\:ss} ET, " +
-                $"TP {TakeProfitTicks} ticks, SL {StopLossTicks} ticks, close everything at {_endTime:hh\\:mm\\:ss} ET. " +
+                $"{(Direction == 0 ? "SELL" : "BUY")} {MiniQty} {MiniSymbol.Name}. Windows (ET): " +
+                string.Join("; ", _windows.Select(w => $"{w.Name} enter {w.Start:hh\\:mm\\:ss}" +
+                    (w.Second.HasValue ? $", again at {w.Second.Value:hh\\:mm\\:ss} if closed" : "") +
+                    $", close all {w.End:hh\\:mm\\:ss}")) + ". " +
+                $"TP {TakeProfitTicks} ticks, SL {StopLossTicks} ticks. " +
                 $"Tick value: {MicroSymbol.Name} ${TickValue(MicroSymbol):F2}, {MiniSymbol.Name} ${TickValue(MiniSymbol):F2}. Log: {_csvPath}.",
                 StrategyLoggingLevel.Info);
         }
@@ -277,30 +328,76 @@ namespace strategyTesting
 
             switch (_state)
             {
-                case TradeState.Idle:
-                    if (!IsTradingDay(_dayEt) || tod < _startTime) return;
-                    if (tod >= _endTime || tod > _startTime + EntryLateLimit)
-                    {
-                        _state = TradeState.Done;
-                        Log($"Start time {_startTime:hh\\:mm\\:ss} already passed today; no straddle until the next trading day.",
-                            StrategyLoggingLevel.Info);
-                        return;
-                    }
-                    Enter(nowEt);
-                    return;
-
                 case TradeState.InTrade:
-                    if (tod >= _endTime)
+                    if (tod >= _active.End)
                     {
-                        BeginClosing("END_TIME", $"end time {_endTime:hh\\:mm\\:ss}", nowUtc);
+                        BeginClosing("END_TIME", $"{_active.Name} end time {_active.End:hh\\:mm\\:ss}", nowUtc);
                         return;
                     }
+                    SkipEntriesDue(tod);
                     ManageInTrade(nowUtc);
                     return;
 
                 case TradeState.Closing:
+                    SkipEntriesDue(tod);
                     ManageClosing(nowUtc);
                     return;
+
+                default:   // Idle / Done: flat, look for the next entry time
+                    TryEntries(nowEt);
+                    return;
+            }
+        }
+
+        // Opens a straddle when a window's entry time arrives and nothing is open.
+        private void TryEntries(DateTime nowEt)
+        {
+            if (!IsTradingDay(_dayEt)) return;
+            TimeSpan tod = nowEt.TimeOfDay;
+            foreach (Window w in _windows)
+            {
+                if (!w.FirstHandled && tod >= w.Start)
+                {
+                    w.FirstHandled = true;
+                    if (tod >= w.End || tod > w.Start + EntryLateLimit)
+                        Log($"{w.Name} start time {w.Start:hh\\:mm\\:ss} already passed today; no {w.Name} straddle at that time.",
+                            StrategyLoggingLevel.Info);
+                    else { Enter(nowEt, w); return; }
+                }
+                if (w.Second.HasValue && !w.SecondHandled && tod >= w.Second.Value)
+                {
+                    w.SecondHandled = true;
+                    if (tod >= w.End || tod > w.Second.Value + EntryLateLimit)
+                        Log($"{w.Name} second entry time {w.Second.Value:hh\\:mm\\:ss} already passed today; no second straddle.",
+                            StrategyLoggingLevel.Info);
+                    else
+                    {
+                        Log($"{w.Name} second entry time {w.Second.Value:hh\\:mm\\:ss}: previous straddle is closed, opening a new straddle.",
+                            StrategyLoggingLevel.Trading);
+                        Enter(nowEt, w);
+                        return;
+                    }
+                }
+            }
+        }
+
+        // A straddle is still open when an entry time arrives: that entry is skipped for today.
+        private void SkipEntriesDue(TimeSpan tod)
+        {
+            foreach (Window w in _windows)
+            {
+                if (!w.FirstHandled && tod >= w.Start)
+                {
+                    w.FirstHandled = true;
+                    Log($"{w.Name} start time {w.Start:hh\\:mm\\:ss}: previous straddle is still open; entry skipped today.",
+                        StrategyLoggingLevel.Info);
+                }
+                if (w.Second.HasValue && !w.SecondHandled && tod >= w.Second.Value)
+                {
+                    w.SecondHandled = true;
+                    Log($"{w.Name} second entry time {w.Second.Value:hh\\:mm\\:ss}: previous straddle is still open; no second straddle today.",
+                        StrategyLoggingLevel.Info);
+                }
             }
         }
 
@@ -312,14 +409,17 @@ namespace strategyTesting
             _state = TradeState.Idle;
             _legs.Clear();
             _skipNote = "";
+            foreach (Window w in _windows) w.FirstHandled = w.SecondHandled = false;
         }
 
         // ------------------------------------------------------------------
         // Entry
         // ------------------------------------------------------------------
 
-        private void Enter(DateTime nowEt)
+        private void Enter(DateTime nowEt, Window window)
         {
+            _active = window;
+            _enteredEt = nowEt;
             string block = "";
             if (!Core.Instance.Connections.All.Any(c => c.State == ConnectionState.Connected)) block = "not connected";
             else if (AnyPositionsOrWorkingOrders()) block = "a position or working order already exists on the micro or mini symbol";
@@ -327,7 +427,7 @@ namespace strategyTesting
             {
                 _state = TradeState.Done;
                 _skipNote = block;
-                Log($"Straddle SKIPPED today: {block}.", StrategyLoggingLevel.Error);
+                Log($"{window.Name} straddle SKIPPED at {nowEt:HH:mm:ss}: {block}.", StrategyLoggingLevel.Error);
                 WriteRow("SKIPPED", block);
                 return;
             }
@@ -337,12 +437,11 @@ namespace strategyTesting
             _legs.Clear();
             _legs.Add(new Leg { Name = "MICRO", Symbol = MicroSymbol, Qty = MicroQty, Side = microSide, FeePerSide = Math.Max(0, MicroFeePerSide) });
             _legs.Add(new Leg { Name = "MINI", Symbol = MiniSymbol, Qty = MiniQty, Side = miniSide, FeePerSide = Math.Max(0, MiniFeePerSide) });
-            _enteredEt = nowEt;
             _state = TradeState.InTrade;
 
             foreach (Leg leg in _legs) PlaceEntry(leg);
 
-            Log("Straddle ENTERED: " + string.Join(", ", _legs.Select(l =>
+            Log($"{window.Name} straddle ENTERED (close all at {window.End:hh\\:mm\\:ss} ET): " + string.Join(", ", _legs.Select(l =>
                     $"{l.Side} {l.Qty} {l.Symbol.Name} (last {Fmt(l.Symbol.Last, "G10")})" +
                     (l.OrderFailed ? $" FAILED: {l.FailNote}" : ""))) +
                 $"; TP {TakeProfitTicks}t / SL {StopLossTicks}t on each leg.", StrategyLoggingLevel.Trading);
@@ -461,7 +560,7 @@ namespace strategyTesting
             if (!double.IsNaN(net)) _cumulativePnl += net;
             _state = TradeState.Done;
 
-            Log($"Straddle closed ({outcome}): " + string.Join(", ", _legs.Select(l =>
+            Log($"{_active?.Name} straddle closed ({outcome}): " + string.Join(", ", _legs.Select(l =>
                     $"{l.Name} {l.Side} {l.Qty} {l.Symbol.Name} in {Fmt(l.EntryFill, "G10")} out {Fmt(l.ExitFill, "G10")} " +
                     $"P&L {Fmt(LegGross(l))}{(l.ExitReason.Length > 0 ? " " + l.ExitReason : "")} " +
                     $"(MAE {Fmt(l.MaeTicks, "F0")}t ${Fmt(ExcursionDollars(l, l.MaeTicks))}, " +
@@ -643,7 +742,7 @@ namespace strategyTesting
         // ------------------------------------------------------------------
 
         private const string CsvHeader =
-            "date,outcome,detail,entry_time,micro_symbol,micro_side,micro_qty,micro_entry,micro_exit,micro_exit_reason,micro_pnl," +
+            "date,session,outcome,detail,entry_time,micro_symbol,micro_side,micro_qty,micro_entry,micro_exit,micro_exit_reason,micro_pnl," +
             "micro_mae_ticks,micro_mfe_ticks,micro_mae,micro_mfe,micro_entry_time,micro_exit_time," +
             "mini_symbol,mini_side,mini_qty,mini_entry,mini_exit,mini_exit_reason,mini_pnl," +
             "mini_mae_ticks,mini_mfe_ticks,mini_mae,mini_mfe,mini_entry_time,mini_exit_time,gross_pnl,fees,net_pnl,run_pnl_after";
@@ -655,6 +754,7 @@ namespace strategyTesting
             var v = new List<string>
             {
                 _dayEt.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                _active?.Name ?? "",
                 outcome,
                 CsvText(detail),
                 _legs.Count == 0 ? "" : _enteredEt.ToString("HH:mm:ss", CultureInfo.InvariantCulture)
