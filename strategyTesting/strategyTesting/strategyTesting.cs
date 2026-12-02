@@ -27,7 +27,7 @@ namespace strategyTesting
     ///   - Stop: strategy-managed. When a 1-minute bar closes 40+ ticks against the entry, that
     ///     side alone is closed with a MARKET order (its TP is cancelled first). The other side
     ///     is untouched. Rejected closes are retried every 5 s (every 30 s after 12 rejects).
-    ///   - Backup stop: broker STOP order at entry -/+ 200 ticks, placed with the TP. It sits on the
+    ///   - Backup stop: broker STOP order at entry -/+ 60 ticks, placed with the TP. It sits on the
     ///     server so a side still exits if the strategy fails (crash, disconnect). It only fills
     ///     if the bar-close stop has not closed the side first.
     /// When one side closes, its remaining TP / backup stop are cancelled.
@@ -76,7 +76,7 @@ namespace strategyTesting
         public int TpTicksOvernight = 100;
 
         [InputParameter("Backup broker stop (ticks, BACKUP_TICKS)", 12, 1, 100000, 1, 0)]
-        public int BackupTicks = 200;
+        public int BackupTicks = 60;
 
         // Used for a fill only when the broker does not report a fee for it (none, or 0).
         [InputParameter("Micro fee per side ($, when broker fee not reported)", 13, 0, 100, 0.01, 2)]
@@ -213,7 +213,7 @@ namespace strategyTesting
         {
             Name = "strategyTesting";
             Description = "Straddle: long micro / short mini at each entry time (default 01:01, 02:01, 09:30, 10:00 ET), " +
-                          "broker TP limit + 200-tick backup stop (exit if the strategy fails), 40-tick stop on 1-minute bar closes, flat at each leg's flat time.";
+                          "broker TP limit + 60-tick backup stop (exit if the strategy fails), 40-tick stop on 1-minute bar closes, flat at each leg's flat time.";
         }
 
         // ------------------------------------------------------------------
