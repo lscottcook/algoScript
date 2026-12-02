@@ -24,8 +24,17 @@ namespace strategyTesting
     ///
     /// At the window's end time any working orders on the two symbols are
     /// cancelled and anything still open is closed at market. Stopping the strategy does the same.
-    /// Backup: if a leg is past its stop loss by BackupStopExtraTicks (bracket missing or not
-    /// filled), the strategy closes that leg at market itself.
+    /// Backup stop (for when the broker TP/SL cannot fill, e.g. a CME volatility halt):
+    ///   1. Each open leg is checked every second against its entry price.
+    ///   2. At SL + 4 ticks (44 by default) against the entry, a 5-second timer starts.
+    ///   3. If the broker stop fills or price comes back during the wait, nothing is done.
+    ///   4. Still open after 5 s: that leg's TP/SL are cancelled (the other leg's orders stay).
+    ///   5. 0.5 s later a market order closes the leg.
+    ///   6. Rejected: a new market order every 5 s, one working at a time, sized from the position.
+    ///   7. After 12 rejects in a row, every 30 s instead.
+    ///   8. Retrying stops once the leg is flat.
+    ///   9. When the straddle finishes, every working order on the account is cancelled.
+    /// The broker TP/SL are still sent with every entry, unchanged.
     ///
     /// Second entry (input, default 10:00 ET): if the first straddle is already fully closed at
     /// that moment, a new straddle with the same settings is opened. If the first is still open
@@ -102,6 +111,12 @@ namespace strategyTesting
         private static readonly TimeSpan EntryLateLimit = TimeSpan.FromSeconds(60);
         // Client-side backup for a missing broker stop: close a leg this many ticks past its SL.
         private const int BackupStopExtraTicks = 4;
+        // Backup stop timing (e.g. CME halts, when the broker TP/SL cannot fill).
+        private const int BackupWaitSeconds = 5;          // leg past the backup level this long -> take over
+        private const int BackupCloseDelayMs = 500;       // after cancelling the leg's TP/SL, before the first close
+        private const int BackupRetrySeconds = 5;         // between close attempts
+        private const int BackupSlowAfterRejects = 12;    // rejects in a row before slowing down
+        private const int BackupSlowRetrySeconds = 30;
         private const int CloseRetrySeconds = 5;
         private const int StopFlattenWaitSeconds = 5;
         // The broker does not always report every exit fill (seen 2026-12-01: account flat, 3 of 10
@@ -129,7 +144,14 @@ namespace strategyTesting
             public double EntryFill => EntryQty > 0 ? EntryNotional / EntryQty : double.NaN;
             public double ExitFill => ExitQty > 0 ? ExitNotional / ExitQty : double.NaN;
             public string ExitReason = "";
-            public bool BackupClosed;
+            // Backup stop. TriggerUtc: when price first reached the backup level (MinValue = not armed).
+            // Active: the strategy has cancelled this leg's TP/SL and is closing it with its own orders.
+            public DateTime BackupTriggerUtc = DateTime.MinValue;
+            public bool BackupActive, BackupFlatLogged;
+            public string BackupOrderId;                  // the one backup close order allowed at a time
+            public double BackupOrderPos;                 // net position when that order was sent
+            public int BackupAttempts, BackupRejects;     // rejects = in a row
+            public DateTime BackupNextUtc = DateTime.MaxValue;
             // Excursion from the average entry fill while the leg is open, in ticks (+ = in our favor).
             // MAE = worst (0 or below), MFE = best (0 or above). NaN until the first entry fill.
             public double MaeTicks = double.NaN, MfeTicks = double.NaN;
@@ -525,23 +547,7 @@ namespace strategyTesting
 
         private void ManageInTrade(DateTime nowUtc)
         {
-            foreach (Leg leg in _legs)
-            {
-                if (leg.EntryQty <= 0 || leg.BackupClosed || !HasPosition(leg.Symbol)) continue;
-                double last = leg.Symbol.Last;
-                if (double.IsNaN(last) || last <= 0) continue;
-                UpdateExcursion(leg, last);   // backup in case a trade print was missed
-                double ticks = (last - leg.EntryFill) * leg.Dir / leg.Symbol.TickSize;
-                if (ticks <= -(StopLossTicks + BackupStopExtraTicks))
-                {
-                    leg.BackupClosed = true;
-                    leg.ExitReason = "BACKUP_STOP";
-                    Log($"{leg.Name} {leg.Symbol.Name} is {-ticks:F0} ticks against the entry (SL {StopLossTicks}); " +
-                        "broker stop did not close it - closing at market.", StrategyLoggingLevel.Error);
-                    CancelWorkingOrders("backup stop", leg.Symbol);
-                    ClosePositions("backup stop", leg.Symbol);
-                }
-            }
+            foreach (Leg leg in _legs) CheckBackupStop(leg, nowUtc);
 
             // Both legs filled and both flat (TP/SL hit on each): straddle done.
             if (AnyPositionsOrWorkingOrders()) { _flatSinceUtc = DateTime.MinValue; return; }
@@ -565,6 +571,158 @@ namespace strategyTesting
         }
 
         // ------------------------------------------------------------------
+        // Backup stop (broker TP/SL not filling, e.g. during a CME halt)
+        // ------------------------------------------------------------------
+
+        // Runs every second for each leg.
+        //   1. Watch: compare the open leg's price with its entry.
+        //   2. Trigger: StopLoss + BackupStopExtraTicks against the entry starts a BackupWaitSeconds timer.
+        //   3. Wait: broker stop fills or price comes back -> timer cleared, nothing done.
+        //   4. Cancel: still open after the wait -> cancel this leg's TP/SL only.
+        //   5. Close: BackupCloseDelayMs later, a market order sized from the current position.
+        //   6-8. ManageBackupClose retries until the leg is flat.
+        private void CheckBackupStop(Leg leg, DateTime nowUtc)
+        {
+            if (leg.EntryQty <= 0) return;
+            if (leg.BackupActive) { ManageBackupClose(leg, nowUtc); return; }
+
+            if (Math.Abs(NetPosition(leg.Symbol)) < 1e-9)
+            {
+                if (leg.BackupTriggerUtc != DateTime.MinValue)
+                {
+                    leg.BackupTriggerUtc = DateTime.MinValue;
+                    Log($"{leg.Name} {leg.Symbol.Name} backup stop: leg closed by the broker during the wait; backup not needed.",
+                        StrategyLoggingLevel.Trading);
+                }
+                return;
+            }
+
+            double last = leg.Symbol.Last;
+            if (double.IsNaN(last) || last <= 0 || double.IsNaN(leg.EntryFill)) return;
+            UpdateExcursion(leg, last);   // in case a trade print was missed
+            double ticks = (last - leg.EntryFill) * leg.Dir / leg.Symbol.TickSize;
+            int level = StopLossTicks + BackupStopExtraTicks;
+
+            if (ticks > -level)
+            {
+                if (leg.BackupTriggerUtc != DateTime.MinValue)
+                {
+                    leg.BackupTriggerUtc = DateTime.MinValue;
+                    Log($"{leg.Name} {leg.Symbol.Name} backup stop: price came back to {-ticks:F0} ticks against; timer cleared.",
+                        StrategyLoggingLevel.Trading);
+                }
+                return;
+            }
+
+            if (leg.BackupTriggerUtc == DateTime.MinValue)
+            {
+                leg.BackupTriggerUtc = nowUtc;
+                Log($"{leg.Name} {leg.Symbol.Name} backup stop ARMED: {-ticks:F0} ticks against the entry (SL {StopLossTicks}, " +
+                    $"backup at {level}). Taking over in {BackupWaitSeconds}s if the broker stop has not filled.",
+                    StrategyLoggingLevel.Error);
+                return;
+            }
+            if ((nowUtc - leg.BackupTriggerUtc).TotalSeconds < BackupWaitSeconds) return;
+
+            // Still open after the wait: cancel this leg's TP/SL (the other leg's orders stay), then close it.
+            leg.BackupActive = true;
+            leg.BackupNextUtc = nowUtc.AddMilliseconds(BackupCloseDelayMs + 1000);   // fallback if the delayed send does not run
+            Log($"{leg.Name} {leg.Symbol.Name} backup stop TAKING OVER: still open {BackupWaitSeconds}s after reaching " +
+                $"{level} ticks against ({-ticks:F0} now). Cancelling its take profit and stop loss; market close in " +
+                $"{BackupCloseDelayMs}ms.", StrategyLoggingLevel.Error);
+            CancelWorkingOrders("backup stop", leg.Symbol);
+
+            System.Threading.Tasks.Task.Delay(BackupCloseDelayMs).ContinueWith(_ =>
+            {
+                if (_stopping) return;
+                lock (_sync)
+                {
+                    if (_stopping || !_legs.Contains(leg) || leg.BackupAttempts > 0) return;
+                    if (_state != TradeState.InTrade && _state != TradeState.Closing) return;
+                    ManageBackupClose(leg, DateTime.UtcNow, force: true);
+                }
+            });
+        }
+
+        //   6. Retry: a new market order every BackupRetrySeconds while the leg is still open.
+        //      Only one backup close order works at a time; each is sized from the current position.
+        //   7. Slow down: after BackupSlowAfterRejects rejects in a row, retry every BackupSlowRetrySeconds.
+        //   8. Stop when flat.
+        private void ManageBackupClose(Leg leg, DateTime nowUtc, bool force = false)
+        {
+            double pos = NetPosition(leg.Symbol);
+            if (Math.Abs(pos) < 1e-9)
+            {
+                if (!leg.BackupFlatLogged)
+                {
+                    leg.BackupFlatLogged = true;
+                    Log($"{leg.Name} {leg.Symbol.Name} backup stop: leg is flat after {leg.BackupAttempts} close order(s).",
+                        StrategyLoggingLevel.Trading);
+                }
+                return;
+            }
+            leg.BackupFlatLogged = false;
+            if (!force && nowUtc < leg.BackupNextUtc) return;
+            int rejectsBefore = leg.BackupRejects;
+
+            // The previous close order: still working -> wait for it (one at a time).
+            if (leg.BackupOrderId != null)
+            {
+                Order prev = Core.Instance.Orders.FirstOrDefault(o => o.Id == leg.BackupOrderId);
+                if (prev != null && IsWorking(prev))
+                {
+                    leg.BackupNextUtc = nowUtc.AddSeconds(BackupInterval(leg));
+                    return;
+                }
+                // Gone without flattening us. If the position did not shrink, the exchange rejected or cancelled it.
+                if (Math.Abs(pos) >= Math.Abs(leg.BackupOrderPos) - 1e-9) leg.BackupRejects++;
+                else leg.BackupRejects = 0;
+                leg.BackupOrderId = null;
+            }
+
+            Side side = pos > 0 ? Side.Sell : Side.Buy;
+            double qty = Math.Abs(pos);
+            leg.BackupAttempts++;
+            TradingOperationResult result = Core.Instance.PlaceOrder(new PlaceOrderRequestParameters
+            {
+                Symbol = leg.Symbol,
+                Account = CurrentAccount,
+                Side = side,
+                Quantity = qty,
+                OrderTypeId = OrderType.Market,
+                TimeInForce = TimeInForce.Day,
+                Comment = $"STRADDLE_{leg.Name}_BACKUP"
+            });
+            if (result.Status == TradingOperationResultStatus.Success)
+            {
+                leg.BackupOrderId = result.OrderId;
+                leg.BackupOrderPos = pos;
+                Log($"{leg.Name} backup close #{leg.BackupAttempts} sent: {side} {qty:G} {leg.Symbol.Name} at market " +
+                    $"(order {result.OrderId}).", StrategyLoggingLevel.Trading);
+            }
+            else
+            {
+                leg.BackupRejects++;
+                Log($"{leg.Name} backup close #{leg.BackupAttempts} REJECTED: {side} {qty:G} {leg.Symbol.Name}: " +
+                    $"{result.Message} ({leg.BackupRejects} in a row).", StrategyLoggingLevel.Error);
+            }
+            if (rejectsBefore < BackupSlowAfterRejects && leg.BackupRejects >= BackupSlowAfterRejects)
+                Log($"{leg.Name} backup close: {BackupSlowAfterRejects} rejects in a row; retrying every {BackupSlowRetrySeconds}s.",
+                    StrategyLoggingLevel.Error);
+            leg.BackupNextUtc = nowUtc.AddSeconds(BackupInterval(leg));
+        }
+
+        private static int BackupInterval(Leg leg) =>
+            leg.BackupRejects >= BackupSlowAfterRejects ? BackupSlowRetrySeconds : BackupRetrySeconds;
+
+        // Net position on the account for a symbol: + long, - short.
+        private double NetPosition(Symbol symbol)
+        {
+            return Core.Instance.Positions.Where(p => IsOurAccount(p.Account) && SameSymbol(p.Symbol, symbol))
+                .Sum(p => p.Side == Side.Buy ? p.Quantity : -p.Quantity);
+        }
+
+        // ------------------------------------------------------------------
         // Closing
         // ------------------------------------------------------------------
 
@@ -574,19 +732,28 @@ namespace strategyTesting
             _closingStartUtc = nowUtc;
             _skipNote = reason;
             Log($"Straddle {reason}: {detail}. Cancelling orders and closing at market.", StrategyLoggingLevel.Trading);
-            CancelWorkingOrders(reason);
-            CloseAllPositions(reason);
+            CloseLegsNotInBackup(reason);
+        }
+
+        // End-time / failed-entry close. A leg the backup stop has taken over is left to it, so the two
+        // never cancel each other's orders or send two closes for the same position.
+        private void CloseLegsNotInBackup(string reason)
+        {
+            foreach (Symbol s in new[] { MicroSymbol, MiniSymbol })
+            {
+                if (_legs.Any(l => l.BackupActive && SameSymbol(l.Symbol, s))) continue;
+                CancelWorkingOrders(reason, s);
+                ClosePositions(reason, s);
+            }
         }
 
         private void ManageClosing(DateTime nowUtc)
         {
+            foreach (Leg leg in _legs.Where(l => l.BackupActive)) ManageBackupClose(leg, nowUtc);
             if (AnyPositionsOrWorkingOrders())
             {
                 if ((nowUtc - _lastCloseRequestUtc).TotalSeconds >= CloseRetrySeconds)
-                {
-                    CancelWorkingOrders(_skipNote + " retry");
-                    CloseAllPositions(_skipNote + " retry");
-                }
+                    CloseLegsNotInBackup(_skipNote + " retry");
                 return;
             }
             // Flat: give the closing executions a few seconds to arrive.
@@ -597,6 +764,7 @@ namespace strategyTesting
 
         private void FinishDay(string outcome)
         {
+            CancelAllAccountOrders(outcome);
             double gross = 0, fees = 0;
             bool missing = false;
             foreach (Leg leg in _legs)
@@ -700,8 +868,8 @@ namespace strategyTesting
                     if (leg.FirstExitEt == DateTime.MinValue) leg.FirstExitEt = FillTimeEt(trade);
                     // Reason per fill: a leg can exit partly at the stop and partly at the target.
                     double ticks = (trade.Price - leg.EntryFill) * leg.Dir / leg.Symbol.TickSize;
-                    string reason = _state == TradeState.Closing ? _skipNote
-                        : leg.BackupClosed ? "BACKUP_STOP"
+                    string reason = leg.BackupActive ? "BACKUP_STOP"
+                        : _state == TradeState.Closing ? _skipNote
                         : ticks >= TakeProfitTicks - 1 ? "TAKE_PROFIT"
                         : ticks <= -(StopLossTicks - 1) ? "STOP_LOSS" : "CLOSED";
                     if (leg.ExitReason.Length == 0) leg.ExitReason = reason;
@@ -754,6 +922,23 @@ namespace strategyTesting
                 TradingOperationResult result = Core.Instance.CancelOrder((IOrder)order);
                 if (result.Status != TradingOperationResultStatus.Success)
                     Log($"Cancel failed ({reason}): order {order.Id} {order.Symbol?.Name}: {result.Message}", StrategyLoggingLevel.Error);
+            }
+        }
+
+        // Backup stop step 9: when a straddle finishes, cancel every working order on the account
+        // (all symbols), so no leftover TP/SL or backup close can fill later.
+        private void CancelAllAccountOrders(string reason)
+        {
+            List<Order> working = Core.Instance.Orders.Where(o => IsOurAccount(o.Account) && IsWorking(o)).ToList();
+            if (working.Count == 0) return;
+            Log($"Straddle finished ({reason}): cancelling {working.Count} working order(s) on the account: " +
+                string.Join(", ", working.Select(o => $"{o.Symbol?.Name} {o.Side} {o.OrderTypeId} {o.Id}")) + ".",
+                StrategyLoggingLevel.Trading);
+            foreach (Order order in working)
+            {
+                TradingOperationResult result = Core.Instance.CancelOrder((IOrder)order);
+                if (result.Status != TradingOperationResultStatus.Success)
+                    Log($"Cancel failed (finish): order {order.Id} {order.Symbol?.Name}: {result.Message}", StrategyLoggingLevel.Error);
             }
         }
 
