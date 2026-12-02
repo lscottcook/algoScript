@@ -27,9 +27,13 @@ namespace strategyTesting
     ///   - Stop: strategy-managed. When a 1-minute bar closes 40+ ticks against the entry, that
     ///     side alone is closed with a MARKET order (its TP is cancelled first). The other side
     ///     is untouched. Rejected closes are retried every 5 s (every 30 s after 12 rejects).
-    ///   - Backup stop: broker STOP order at entry -/+ 60 ticks, placed with the TP. It sits on the
-    ///     server so a side still exits if the strategy fails (crash, disconnect). It only fills
-    ///     if the bar-close stop has not closed the side first.
+    ///   - 60-tick 5-second cap: strategy-managed. If every trade print stays 60+ ticks against the
+    ///     entry for 5 full seconds, that side is closed at market. A spike that comes back under
+    ///     60 ticks within 5 s resets the timer and does nothing. This caps the overshoot past the
+    ///     bar-close stop between bar closes.
+    ///   - Backup stop: broker STOP order at entry -/+ 175 ticks, placed with the TP. It sits on the
+    ///     server and is only the failure backup: it fills if the strategy dies (crash, disconnect)
+    ///     and price runs 175 ticks against. With the strategy running it should almost never fill.
     /// When one side closes, its remaining TP / backup stop are cancelled.
     /// At the flat time, the leg's working orders are cancelled and what is open is closed at market.
     /// When both sides are closed, every working order of that leg is cancelled.
@@ -75,17 +79,23 @@ namespace strategyTesting
         [InputParameter("Take profit, legs before 09:30 (ticks, TP_TICKS_OVERNIGHT)", 11, 1, 100000, 1, 0)]
         public int TpTicksOvernight = 100;
 
-        [InputParameter("Backup broker stop (ticks, BACKUP_TICKS)", 12, 1, 100000, 1, 0)]
-        public int BackupTicks = 60;
+        [InputParameter("Cap - ticks against the entry (CAP_TICKS)", 12, 1, 100000, 1, 0)]
+        public int CapTicks = 60;
+
+        [InputParameter("Cap - seconds price must stay there (CAP_SECONDS)", 13, 0, 3600, 1, 0)]
+        public int CapSeconds = 5;
+
+        [InputParameter("Backup broker stop if the strategy fails (ticks, BACKUP_TICKS)", 14, 1, 100000, 1, 0)]
+        public int BackupTicks = 175;
 
         // Used for a fill only when the broker does not report a fee for it (none, or 0).
-        [InputParameter("Micro fee per side ($, when broker fee not reported)", 13, 0, 100, 0.01, 2)]
+        [InputParameter("Micro fee per side ($, when broker fee not reported)", 15, 0, 100, 0.01, 2)]
         public double MicroFeePerSide = 0.60;
 
-        [InputParameter("Mini fee per side ($, when broker fee not reported)", 14, 0, 100, 0.01, 2)]
+        [InputParameter("Mini fee per side ($, when broker fee not reported)", 16, 0, 100, 0.01, 2)]
         public double MiniFeePerSide = 0.65;
 
-        [InputParameter("Starting Balance", 15)]
+        [InputParameter("Starting Balance", 17)]
         public double StartingBalance { get; set; }
 
         // ------------------------------------------------------------------
@@ -157,6 +167,8 @@ namespace strategyTesting
             public int CloseAttempts, CloseRejects, ProtectFailures;
             public DateTime CloseNextUtc = DateTime.MinValue, ProtectNextUtc = DateTime.MinValue;
             public bool NoPositionLogged;
+            // 60-tick cap: when price first reached the cap level (MinValue = not armed).
+            public DateTime CapSinceUtc = DateTime.MinValue;
             public string ExitReason = "";
             public double MaeTicks = double.NaN, MfeTicks = double.NaN;
             public DateTime FirstEntryEt = DateTime.MinValue, FirstExitEt = DateTime.MinValue;
@@ -187,6 +199,7 @@ namespace strategyTesting
         {
             public DateTime StartUtc = DateTime.MinValue;
             public double Close = double.NaN;
+            public double LastPrice = double.NaN;   // latest trade print (for the 60-tick cap)
             public bool HasTrade;
             public double LastClose = double.NaN;
             public DateTime LastCloseStartUtc = DateTime.MinValue;
@@ -213,7 +226,7 @@ namespace strategyTesting
         {
             Name = "strategyTesting";
             Description = "Straddle: long micro / short mini at each entry time (default 01:01, 02:01, 09:30, 10:00 ET), " +
-                          "broker TP limit + 60-tick backup stop (exit if the strategy fails), 40-tick stop on 1-minute bar closes, flat at each leg's flat time.";
+                          "broker TP limit, 60-tick 5-second cap, 175-tick broker backup stop (exit if the strategy fails), 40-tick stop on 1-minute bar closes, flat at each leg's flat time.";
         }
 
         // ------------------------------------------------------------------
@@ -228,10 +241,10 @@ namespace strategyTesting
             if (CurrentAccount == null) { Log("Account must be selected.", StrategyLoggingLevel.Error); return; }
             if (MicroSymbol == null || MiniSymbol == null) { Log("Micro and mini symbols must be selected.", StrategyLoggingLevel.Error); return; }
             if (MicroQty < 1 || MiniQty < 1) { Log("Quantities must be at least 1.", StrategyLoggingLevel.Error); return; }
-            if (StopTicks < 1 || TpTicksMorning < 1 || TpTicksOvernight < 1 || BackupTicks < 1)
-            { Log("Stop, take profit and backup stop must be at least 1 tick.", StrategyLoggingLevel.Error); return; }
-            if (BackupTicks <= StopTicks)
-                Log($"Backup stop ({BackupTicks}t) is not beyond the bar-close stop ({StopTicks}t); it may fill first.", StrategyLoggingLevel.Error);
+            if (StopTicks < 1 || TpTicksMorning < 1 || TpTicksOvernight < 1 || BackupTicks < 1 || CapTicks < 1 || CapSeconds < 0)
+            { Log("Stop, take profit, cap and backup stop must be at least 1 tick.", StrategyLoggingLevel.Error); return; }
+            if (BackupTicks <= CapTicks)
+                Log($"Backup stop ({BackupTicks}t) is not beyond the {CapTicks}-tick cap; it may fill first.", StrategyLoggingLevel.Error);
             if (!BuildSlots(out string slotError)) { Log(slotError, StrategyLoggingLevel.Error); return; }
 
             Symbol micro = Core.GetSymbol(MicroSymbol.CreateInfo());
@@ -283,7 +296,7 @@ namespace strategyTesting
             Log($"Straddle started. {(Direction == 0 ? "BUY" : "SELL")} {MicroQty} {MicroSymbol.Name} / " +
                 $"{(Direction == 0 ? "SELL" : "BUY")} {MiniQty} {MiniSymbol.Name}. Legs (ET): " +
                 string.Join("; ", _slots.Select(d => $"{d.Name} enter {d.Entry:hh\\:mm\\:ss}, flat {d.Flat:hh\\:mm\\:ss}, TP {d.TpTicks}t")) +
-                $". Stop {StopTicks}t on 1-minute bar close, backup broker stop {BackupTicks}t. " +
+                $". Stop {StopTicks}t on 1-minute bar close, cap {CapTicks}t held {CapSeconds}s, backup broker stop {BackupTicks}t. " +
                 $"Tick value: {MicroSymbol.Name} ${TickValue(MicroSymbol):F2}, {MiniSymbol.Name} ${TickValue(MiniSymbol):F2}. Log: {_csvPath}.",
                 StrategyLoggingLevel.Info);
         }
@@ -521,6 +534,8 @@ namespace strategyTesting
                         StrategyLoggingLevel.Error);
                 }
 
+                CheckCap(s, leg, _bars[leg.Symbol.Id].LastPrice, nowUtc);
+
                 if (leg.CloseReason != null) ManageClose(s, leg, nowUtc);
                 else if (s.Closing == null && leg.HasPos) EnsureProtection(s, leg, nowUtc);
 
@@ -667,6 +682,45 @@ namespace strategyTesting
                     ManageClose(s, leg, DateTime.UtcNow);
                 }
             }
+        }
+
+        // 60-tick 5-second cap. Price CAP_TICKS+ against the entry starts a timer; any print back under
+        // the cap clears it. Still there after CAP_SECONDS: close the side at market (TP cancelled,
+        // the broker backup stop stays until flat). Runs on every trade print and every timer step.
+        private void CheckCap(Straddle s, Leg leg, double price, DateTime nowUtc)
+        {
+            if (s.Closing != null || leg.CloseReason != null || leg.Remaining * leg.Dir <= Eps
+                || double.IsNaN(leg.RefPrice) || double.IsNaN(price) || price <= 0)
+            {
+                leg.CapSinceUtc = DateTime.MinValue;
+                return;
+            }
+            double ticks = (price - leg.RefPrice) * leg.Dir / leg.Symbol.TickSize;
+            if (ticks > -CapTicks + 1e-6)
+            {
+                if (leg.CapSinceUtc != DateTime.MinValue)
+                {
+                    Log($"{s.Def.Name} {leg.Name} cap: price back to {-ticks:F0} ticks against after " +
+                        $"{(nowUtc - leg.CapSinceUtc).TotalSeconds:F1}s; timer cleared.", StrategyLoggingLevel.Trading);
+                    leg.CapSinceUtc = DateTime.MinValue;
+                }
+                return;
+            }
+            if (leg.CapSinceUtc == DateTime.MinValue)
+            {
+                leg.CapSinceUtc = nowUtc;
+                Log($"{s.Def.Name} {leg.Name} cap ARMED: {leg.Symbol.Name} {price} = {-ticks:F0} ticks against the entry " +
+                    $"{leg.RefPrice} (cap {CapTicks}). Closing if it stays there {CapSeconds}s.", StrategyLoggingLevel.Trading);
+            }
+            if ((nowUtc - leg.CapSinceUtc).TotalSeconds < CapSeconds) return;
+
+            leg.CloseReason = "CAP_STOP";
+            Log($"{s.Def.Name} {leg.Name} CAP STOP: {CapTicks}+ ticks against for {CapSeconds}s ({-ticks:F0} now). " +
+                $"Closing {leg.Remaining:G} at market; take profit cancelled, backup stop left working until flat.",
+                StrategyLoggingLevel.Trading);
+            leg.CapSinceUtc = DateTime.MinValue;
+            CancelRef(leg.Tp, "cap stop");
+            ManageClose(s, leg, nowUtc);
         }
 
         // ------------------------------------------------------------------
@@ -882,9 +936,15 @@ namespace strategyTesting
                     RollBar(symbol, nowUtc);
                     BarBuilder b = _bars[symbol.Id];
                     b.Close = last.Price;
+                    b.LastPrice = last.Price;
                     b.HasTrade = true;
-                    foreach (Leg leg in _open.SelectMany(s => s.Legs).Where(l => SameSymbol(l.Symbol, symbol)))
-                        UpdateExcursion(leg, last.Price);
+                    foreach (Straddle s in _open.ToList())
+                        foreach (Leg leg in s.Legs.Where(l => SameSymbol(l.Symbol, symbol)))
+                        {
+                            UpdateExcursion(leg, last.Price);
+                            // Every print counts: one print back under the cap resets the 5-second timer.
+                            CheckCap(s, leg, last.Price, nowUtc);
+                        }
                 }
                 catch (Exception ex) { Log("Price update error: " + ex, StrategyLoggingLevel.Error); }
             }
