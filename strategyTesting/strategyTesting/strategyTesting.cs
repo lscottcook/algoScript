@@ -997,11 +997,14 @@ namespace strategyTesting
         private void ApplyFill(Straddle s, Leg leg, OrderRef r, Side side, double qty, double price, DateTime timeUtc, double fee, bool synthetic)
         {
             double signed = side == Side.Buy ? qty : -qty;
+            bool isEntry = r != null && r.Role == Role.Entry;
+            // An exit's price counts toward MAE / MFE: update while the side is still open.
+            if (!isEntry) UpdateExcursion(leg, price);
             leg.Pos += signed;
             leg.Cash -= signed * price;
             DateTime et = ToEastern(timeUtc == default ? DateTime.UtcNow : timeUtc);
 
-            if (r != null && r.Role == Role.Entry)
+            if (isEntry)
             {
                 leg.EntryQty += qty;
                 leg.EntryNotional += price * qty;
@@ -1012,7 +1015,6 @@ namespace strategyTesting
             }
             else
             {
-                UpdateExcursion(leg, price);
                 leg.ExitQty += qty;
                 leg.ExitNotional += price * qty;
                 if (leg.FirstExitEt == DateTime.MinValue) leg.FirstExitEt = et;
