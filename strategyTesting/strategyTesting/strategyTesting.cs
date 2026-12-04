@@ -157,6 +157,9 @@ namespace strategyTesting
             // Reported fills. Pos is signed (+ long), Cash = -(signed qty * price) summed.
             public double Pos, Cash, EntryQty, EntryNotional, ExitQty, ExitNotional, Fees;
             public double EntryFill => EntryQty > 0 ? EntryNotional / EntryQty : double.NaN;
+            // Take profit, bar stop, cap and backup are all measured from the actual (average) entry
+            // fill; the bar-close reference price is only a fallback until a fill is known.
+            public double BasePrice => double.IsNaN(EntryFill) ? RefPrice : EntryFill;
             public double ExitFill => ExitQty > 0 ? ExitNotional / ExitQty : double.NaN;
             // The account showed this side flat but the broker never reported every exit fill.
             public bool ForcedFlat;
@@ -506,9 +509,9 @@ namespace strategyTesting
                     string.Join("; ", s.Legs.Where(l => l.EntryFailed).Select(l => $"{l.Name} {l.FailNote}")), nowUtc);
         }
 
-        private double TpPrice(Straddle s, Leg l) => RoundTick(l.Symbol, l.RefPrice + l.Dir * s.Def.TpTicks * l.Symbol.TickSize);
-        private double StopPrice(Leg l) => RoundTick(l.Symbol, l.RefPrice - l.Dir * StopTicks * l.Symbol.TickSize);
-        private double BackupPrice(Leg l) => RoundTick(l.Symbol, l.RefPrice - l.Dir * BackupTicks * l.Symbol.TickSize);
+        private double TpPrice(Straddle s, Leg l) => RoundTick(l.Symbol, l.BasePrice + l.Dir * s.Def.TpTicks * l.Symbol.TickSize);
+        private double StopPrice(Leg l) => RoundTick(l.Symbol, l.BasePrice - l.Dir * StopTicks * l.Symbol.TickSize);
+        private double BackupPrice(Leg l) => RoundTick(l.Symbol, l.BasePrice - l.Dir * BackupTicks * l.Symbol.TickSize);
 
         // ------------------------------------------------------------------
         // Managing an open straddle
@@ -670,13 +673,13 @@ namespace strategyTesting
                 if (s.Closing != null || barStartUtc < FloorMinute(s.EnteredUtc)) continue;
                 foreach (Leg leg in s.Legs.Where(l => SameSymbol(l.Symbol, symbol)))
                 {
-                    if (leg.CloseReason != null || leg.Remaining * leg.Dir <= Eps || double.IsNaN(leg.RefPrice)) continue;
-                    double ticks = (close - leg.RefPrice) * leg.Dir / leg.Symbol.TickSize;
+                    if (leg.CloseReason != null || leg.Remaining * leg.Dir <= Eps || double.IsNaN(leg.BasePrice)) continue;
+                    double ticks = (close - leg.BasePrice) * leg.Dir / leg.Symbol.TickSize;
                     if (ticks > -StopTicks + 1e-6) continue;
 
                     leg.CloseReason = "BAR_STOP";
                     Log($"{s.Def.Name} {leg.Name} BAR STOP: {leg.Symbol.Name} 1-minute bar {ToEastern(barStartUtc):HH:mm} closed at " +
-                        $"{close} = {-ticks:F0} ticks against the entry {leg.RefPrice} (stop {StopTicks}). Closing {leg.Remaining:G} at market; " +
+                        $"{close} = {-ticks:F0} ticks against the entry fill {Fmt(leg.BasePrice, "G10")} (stop {StopTicks}). Closing {leg.Remaining:G} at market; " +
                         "take profit cancelled, backup stop left working until flat.", StrategyLoggingLevel.Trading);
                     CancelRef(leg.Tp, "bar stop");
                     ManageClose(s, leg, DateTime.UtcNow);
@@ -690,12 +693,12 @@ namespace strategyTesting
         private void CheckCap(Straddle s, Leg leg, double price, DateTime nowUtc)
         {
             if (s.Closing != null || leg.CloseReason != null || leg.Remaining * leg.Dir <= Eps
-                || double.IsNaN(leg.RefPrice) || double.IsNaN(price) || price <= 0)
+                || double.IsNaN(leg.BasePrice) || double.IsNaN(price) || price <= 0)
             {
                 leg.CapSinceUtc = DateTime.MinValue;
                 return;
             }
-            double ticks = (price - leg.RefPrice) * leg.Dir / leg.Symbol.TickSize;
+            double ticks = (price - leg.BasePrice) * leg.Dir / leg.Symbol.TickSize;
             if (ticks > -CapTicks + 1e-6)
             {
                 if (leg.CapSinceUtc != DateTime.MinValue)
@@ -710,7 +713,7 @@ namespace strategyTesting
             {
                 leg.CapSinceUtc = nowUtc;
                 Log($"{s.Def.Name} {leg.Name} cap ARMED: {leg.Symbol.Name} {price} = {-ticks:F0} ticks against the entry " +
-                    $"{leg.RefPrice} (cap {CapTicks}). Closing if it stays there {CapSeconds}s.", StrategyLoggingLevel.Trading);
+                    $"fill {Fmt(leg.BasePrice, "G10")} (cap {CapTicks}). Closing if it stays there {CapSeconds}s.", StrategyLoggingLevel.Trading);
             }
             if ((nowUtc - leg.CapSinceUtc).TotalSeconds < CapSeconds) return;
 
