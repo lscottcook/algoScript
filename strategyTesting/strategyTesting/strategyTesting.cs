@@ -22,7 +22,7 @@ namespace strategyTesting
     /// at 18:00); all other legs trade Monday-Friday. A flat time of 00:00 means midnight.
     ///
     /// Volume filter: contracts traded in the 1 minute before entry (e.g. 19:00:00-19:01:00),
-    /// counted from the trade prints on the volume symbol (mini by default). A leg listed in the
+    /// counted from the trade prints on the volume symbol (MNQ by default). A leg listed in the
     /// minimum-volume input is skipped when that minute's volume is below its minimum, or when the
     /// strategy was not running for the whole minute (volume not measured). The 1-minute volume of
     /// both symbols is logged and written to the CSV for every leg.
@@ -82,7 +82,8 @@ namespace strategyTesting
         public string EntryTimesText = "09:30, 10:00, 01:01, 02:01, 19:01, 23:01";
 
 
-        [InputParameter("Flat times (ET, same order as entry times; 00:00 = midnight)", 8)]
+        // Label kept as before so saved settings still load (00:00 = midnight).
+        [InputParameter("Flat times (ET, same order as entry times)", 8)]
         public string FlatTimesText = "10:15, 10:15, 02:00, 03:00, 20:00, 00:00";
 
 
@@ -117,7 +118,7 @@ namespace strategyTesting
             "Mini symbol (NQ)", 0,
             "Micro symbol (MNQ)", 1
         })]
-        public int VolumeSymbolChoice = 0;
+        public int VolumeSymbolChoice = 1;
 
         // Hard skip: entry time = minimum high-low range (ticks) over the N minutes before entry.
         // 09:30=192:30 skips 09:30 when the 09:00:00-09:29:59 range is under 192 ticks.
