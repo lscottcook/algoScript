@@ -1028,6 +1028,15 @@ namespace strategyTesting
                 if (leg.ExitReason.Length == 0) leg.ExitReason = reason;
                 else if (!leg.ExitReason.Split('+').Contains(reason)) leg.ExitReason += "+" + reason;
                 Log($"{s.Def.Name} {leg.Name} exit fill ({reason}): {side} {qty:G} {leg.Symbol.Name} @ {price}.", StrategyLoggingLevel.Trading);
+
+                // Side now flat: cancel its TP / backup stop at once rather than on the next timer step,
+                // so the backup (which price is moving toward on a stop exit) can't fill in that gap.
+                // The side-closed check in Manage stays as the fallback.
+                if (!leg.HasPos)
+                {
+                    CancelRef(leg.Tp, "side flat");
+                    CancelRef(leg.Backup, "side flat");
+                }
             }
 
             if (!double.IsNaN(fee) && Math.Abs(fee) > Eps) leg.Fees += Math.Abs(fee);
