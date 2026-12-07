@@ -46,6 +46,10 @@ namespace strategyTesting
     ///   - Backup stop: broker STOP order at entry -/+ 175 ticks, placed with the TP. It sits on the
     ///     server and is only the failure backup: it fills if the strategy dies (crash, disconnect)
     ///     and price runs 175 ticks against. With the strategy running it should almost never fill.
+    ///   - Breakeven tighten: when one side exits by the bar-close stop or the backup stop, the other
+    ///     side's bar-close stop moves to BREAKEVEN_TICKS (default 0 = its entry fill) for bars closing
+    ///     after that exit. A take-profit or flat-time exit changes nothing. TP and backup orders are
+    ///     never changed.
     /// When one side closes, its remaining TP / backup stop are cancelled.
     /// At the flat time, the leg's working orders are cancelled and what is open is closed at market.
     /// When both sides are closed, every working order of that leg is cancelled.
@@ -124,6 +128,11 @@ namespace strategyTesting
         // 09:30=192:30 skips 09:30 when the 09:00:00-09:29:59 range is under 192 ticks.
         [InputParameter("Minimum range before entry (entry=ticks:minutes, e.g. 09:30=192:30)", 20)]
         public string MinRangeText = "09:30=192:30";
+
+        // When one side exits at a loss (bar-close stop or backup stop), the other side's bar-close
+        // stop moves from STOP_TICKS to this many ticks against its entry fill (0 = the entry price).
+        [InputParameter("Breakeven stop for the other side after a side stops out (ticks, BREAKEVEN_TICKS)", 21, -100000, 100000, 1, 0)]
+        public int BreakevenTicks = 0;
 
         // ------------------------------------------------------------------
         // Constants
@@ -206,6 +215,10 @@ namespace strategyTesting
             // Slippage. Close orders are measured from the price that triggered them (bar close,
             // last price at flat time); TP / backup fills from their order price.
             public double CloseRefPrice = double.NaN;
+            // Breakeven tighten: after the other side stopped out, bars closing after TightFromUtc
+            // use TightStopTicks instead of STOP_TICKS (null = not tightened).
+            public int? TightStopTicks;
+            public DateTime TightFromUtc = DateTime.MaxValue;
             public double ExitSlipTickQty, ExitSlipQty;   // sum of (slip ticks * qty) over exit fills with a reference
             // Ticks worse than the reference: + = paid more / received less.
             public double EntrySlipTicks => double.IsNaN(EntryFill) || double.IsNaN(RefPrice) ? double.NaN
@@ -814,6 +827,8 @@ namespace strategyTesting
         //   Long side:  a bar closing at or below entry - STOP ticks closes the long side at market.
         //   Short side: a bar closing at or above entry + STOP ticks closes the short side at market.
         //   The other side is untouched.
+        //   Breakeven: once the other side has stopped out, bars closing after that exit use
+        //   BREAKEVEN_TICKS (0 = at or beyond the entry) instead of STOP_TICKS (reason BREAKEVEN_STOP).
         private void OnBarClose(Symbol symbol, DateTime barStartUtc, double close)
         {
             foreach (Straddle s in _open)
@@ -822,15 +837,17 @@ namespace strategyTesting
                 foreach (Leg leg in s.Legs.Where(l => SameSymbol(l.Symbol, symbol)))
                 {
                     if (leg.CloseReason != null || leg.Remaining * leg.Dir <= Eps || double.IsNaN(leg.BasePrice)) continue;
+                    bool tight = leg.TightStopTicks.HasValue && barStartUtc.AddMinutes(1) > leg.TightFromUtc;
+                    int stop = tight ? leg.TightStopTicks.Value : StopTicks;
                     double ticks = (close - leg.BasePrice) * leg.Dir / leg.Symbol.TickSize;
-                    if (ticks > -StopTicks + 1e-6) continue;
+                    if (ticks > -stop + 1e-6) continue;
 
-                    leg.CloseReason = "BAR_STOP";
+                    leg.CloseReason = tight ? "BREAKEVEN_STOP" : "BAR_STOP";
                     leg.CloseRefPrice = close;
-                    Log($"{s.Def.Name} {leg.Name} BAR STOP: {leg.Symbol.Name} 1-minute bar {ToEastern(barStartUtc):HH:mm} closed at " +
-                        $"{close} = {-ticks:F0} ticks against the entry fill {Fmt(leg.BasePrice, "G10")} (stop {StopTicks}). Closing {leg.Remaining:G} at market; " +
+                    Log($"{s.Def.Name} {leg.Name} {(tight ? "BREAKEVEN STOP" : "BAR STOP")}: {leg.Symbol.Name} 1-minute bar {ToEastern(barStartUtc):HH:mm} closed at " +
+                        $"{close} = {-ticks:F0} ticks against the entry fill {Fmt(leg.BasePrice, "G10")} (stop {stop}). Closing {leg.Remaining:G} at market; " +
                         "take profit cancelled, backup stop left working until flat.", StrategyLoggingLevel.Trading);
-                    CancelRef(leg.Tp, "bar stop");
+                    CancelRef(leg.Tp, tight ? "breakeven stop" : "bar stop");
                     ManageClose(s, leg, DateTime.UtcNow);
                 }
             }
@@ -974,6 +991,28 @@ namespace strategyTesting
                         $"P&L uses {Fmt(leg.ForcedMark, "G10")} for them");
             Log($"{s.Def.Name} {leg.Name}: treating {Math.Abs(leg.Pos):G} {leg.Symbol.Name} as closed ({why}); " +
                 "the broker did not report those exit fills.", StrategyLoggingLevel.Error);
+            OnSideExited(s, leg, leg.Tp?.Gone == true ? "TAKE_PROFIT" : leg.Backup?.Gone == true ? "BACKUP_STOP" : leg.CloseReason ?? "CLOSED");
+        }
+
+        // A side went flat. If it lost (bar-close stop or backup stop), tighten the other side's
+        // bar-close stop to BREAKEVEN_TICKS from the next bar that closes after now. A take profit,
+        // flat time or any other exit leaves the other side alone, as does an other side that is
+        // already flat or already being closed (both sides out on the same bar close).
+        private void OnSideExited(Straddle s, Leg leg, string how)
+        {
+            if (how != "BAR_STOP" && how != "BACKUP_STOP") return;
+            if (s.Closing != null) return;
+            foreach (Leg other in s.Legs.Where(l => l != leg))
+            {
+                if (!other.HasPos || other.CloseReason != null || other.TightStopTicks.HasValue) continue;
+                other.TightStopTicks = BreakevenTicks;
+                other.TightFromUtc = DateTime.UtcNow;
+                s.Notes.Add($"{other.Name} stop tightened to {BreakevenTicks}t after {leg.Name} {how}");
+                Log($"{s.Def.Name} {other.Name}: {leg.Name} exited by {how}; its bar-close stop moves from {StopTicks} to " +
+                    $"{BreakevenTicks} ticks against the entry fill {Fmt(other.BasePrice, "G10")} " +
+                    $"(level {Fmt(RoundTick(other.Symbol, other.BasePrice - other.Dir * BreakevenTicks * other.Symbol.TickSize), "G10")}), " +
+                    "from the next 1-minute bar close. TP and backup unchanged.", StrategyLoggingLevel.Trading);
+            }
         }
 
         // ------------------------------------------------------------------
@@ -1156,6 +1195,7 @@ namespace strategyTesting
                 {
                     CancelRef(leg.Tp, "side flat");
                     CancelRef(leg.Backup, "side flat");
+                    OnSideExited(s, leg, reason);
                 }
             }
 
