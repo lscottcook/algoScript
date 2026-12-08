@@ -4,6 +4,8 @@ using System.Diagnostics.Metrics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using TradingPlatform.BusinessLayer;
 
 namespace strategyTesting
@@ -138,7 +140,9 @@ namespace strategyTesting
         // Constants
         // ------------------------------------------------------------------
 
-        private const int TimerMs = 250;
+        private const int TimerMs = 50;
+        // Entry trigger: sleep until this long before an entry time, then spin to the exact time.
+        private static readonly TimeSpan EntrySpinLead = TimeSpan.FromMilliseconds(40);
         private static readonly TimeSpan MorningFrom = new TimeSpan(9, 30, 0);
         private static readonly TimeSpan MorningUntil = new TimeSpan(16, 0, 0);
         // Legs entering from 18:00 belong to the evening session: Sunday-Thursday.
@@ -285,6 +289,9 @@ namespace strategyTesting
         private DateTime _printsSinceUtc = DateTime.MaxValue;   // trade prints counted from here (volume is complete after)
         private string _csvPath;
         private System.Timers.Timer _timer;
+        // Fast loop: fires entries at the exact entry time and runs a step as soon as an entry fills.
+        private Thread _fastThread;
+        private readonly AutoResetEvent _wake = new AutoResetEvent(false);
 
         public strategyTesting()
         {
@@ -358,6 +365,8 @@ namespace strategyTesting
             _timer = new System.Timers.Timer(TimerMs) { AutoReset = true };
             _timer.Elapsed += (s, e) => OnTimer();
             _timer.Start();
+            _fastThread = new Thread(FastLoop) { IsBackground = true, Name = "strategyTesting entry", Priority = ThreadPriority.AboveNormal };
+            _fastThread.Start();
 
             Log($"Straddle started. {(Direction == 0 ? "BUY" : "SELL")} {MicroQty} {MicroSymbol.Name} / " +
                 $"{(Direction == 0 ? "SELL" : "BUY")} {MiniQty} {MiniSymbol.Name}. Legs (ET): " +
@@ -451,6 +460,9 @@ namespace strategyTesting
             _timer?.Stop();
             _timer?.Dispose();
             _timer = null;
+            _wake.Set();
+            if (_fastThread != null && _fastThread != Thread.CurrentThread) _fastThread.Join(2000);
+            _fastThread = null;
 
             if (_ready) FlattenOnStop();
 
@@ -518,6 +530,51 @@ namespace strategyTesting
                 if (_stopping) return;
                 try { Step(DateTime.UtcNow); }
                 catch (Exception ex) { Log("Step error: " + ex, StrategyLoggingLevel.Error); }
+            }
+        }
+
+        // Runs entries at the exact entry time (the timer alone can be up to TimerMs late) and runs a
+        // step straight after an entry fill so the TP / backup orders go out without waiting for the timer.
+        private void FastLoop()
+        {
+            DateTime lastFiredUtc = DateTime.MinValue;
+            while (!_stopping)
+            {
+                try
+                {
+                    DateTime target = NextEntryUtc(lastFiredUtc);
+                    TimeSpan wait = target == DateTime.MaxValue ? TimeSpan.FromSeconds(1) : target - DateTime.UtcNow - EntrySpinLead;
+                    if (wait > TimeSpan.Zero)
+                    {
+                        if (wait > TimeSpan.FromSeconds(1)) wait = TimeSpan.FromSeconds(1);
+                        if (_wake.WaitOne(wait)) OnTimer();
+                        continue;
+                    }
+                    while (DateTime.UtcNow < target && !_stopping) Thread.SpinWait(20);
+                    lastFiredUtc = target;
+                    OnTimer();
+                }
+                catch (Exception ex) { Log("Entry trigger error: " + ex, StrategyLoggingLevel.Error); Thread.Sleep(100); }
+            }
+        }
+
+        // The next entry time (UTC) after afterUtc that has not been handled yet; MaxValue if none.
+        private DateTime NextEntryUtc(DateTime afterUtc)
+        {
+            lock (_sync)
+            {
+                DateTime nowEt = ToEastern(DateTime.UtcNow), best = DateTime.MaxValue;
+                for (int day = 0; day <= 1; day++)
+                {
+                    DateTime dateEt = nowEt.Date.AddDays(day);
+                    foreach (SlotDef d in _slots)
+                    {
+                        if (d.HandledDay == dateEt || !IsTradingDay(dateEt, d.Entry)) continue;
+                        DateTime t = EasternToUtc(dateEt + d.Entry);
+                        if (t > afterUtc && t < best) best = t;
+                    }
+                }
+                return best;
             }
         }
 
@@ -597,8 +654,7 @@ namespace strategyTesting
                     WriteSkipRow(d, outcome, skip, nowEt, f);
                     continue;
                 }
-                Log($"{d.Name} leg filters: {filterText}.", StrategyLoggingLevel.Trading);
-                Enter(d, nowUtc, nowEt, f);
+                Enter(d, nowUtc, nowEt, f, filterText);   // logs the filters after the orders are sent
             }
         }
 
@@ -611,7 +667,7 @@ namespace strategyTesting
         // Entry
         // ------------------------------------------------------------------
 
-        private void Enter(SlotDef def, DateTime nowUtc, DateTime nowEt, Filters f)
+        private void Enter(SlotDef def, DateTime nowUtc, DateTime nowEt, Filters f, string filterText)
         {
             var s = new Straddle
             {
@@ -642,17 +698,30 @@ namespace strategyTesting
                     s.Notes.Add($"{leg.Name}: no trades in the minute before entry, bar close of {ToEastern(bar.LastCloseStartUtc):HH:mm} used");
                 leg.PosBefore = NetPosition(leg.Symbol);
             }
+            // Both market orders go out at the same time (PlaceOrder waits for the broker's reply).
+            var jobs = new List<PlaceJob>();
             foreach (Leg leg in s.Legs)
             {
                 if (double.IsNaN(leg.RefPrice) || leg.RefPrice <= 0) { leg.EntryFailed = true; leg.FailNote = "no price"; continue; }
-                leg.Entry = Place(s, leg, Role.Entry, leg.Side, leg.Qty, OrderType.Market, double.NaN, null, out string error);
-                if (leg.Entry == null) { leg.EntryFailed = true; leg.FailNote = error; }
+                jobs.Add(new PlaceJob { S = s, Leg = leg, Role = Role.Entry, Side = leg.Side, Qty = leg.Qty, Type = OrderType.Market });
+            }
+            DateTime sentUtc = DateTime.UtcNow;
+            PlaceMany(jobs);
+            DateTime acceptedUtc = DateTime.UtcNow;
+            foreach (PlaceJob j in jobs)
+            {
+                j.Leg.Entry = j.Ref;
+                if (j.Ref == null) { j.Leg.EntryFailed = true; j.Leg.FailNote = j.Error; }
             }
 
+            DateTime entryUtc = EasternToUtc(nowEt.Date + def.Entry);
+            Log($"{def.Name} leg filters: {filterText}.", StrategyLoggingLevel.Trading);
             Log($"{def.Name} leg ENTERED (flat {def.Flat:hh\\:mm\\:ss} ET): " + string.Join(", ", s.Legs.Select(l =>
                     $"{l.Side} {l.Qty} {l.Symbol.Name} entry price {Fmt(l.RefPrice, "G10")} " +
                     $"(TP {Fmt(TpPrice(s, l), "G10")}, bar stop {Fmt(StopPrice(l), "G10")}, backup {Fmt(BackupPrice(l), "G10")})" +
-                    (l.EntryFailed ? $" FAILED: {l.FailNote}" : ""))) + ".", StrategyLoggingLevel.Trading);
+                    (l.EntryFailed ? $" FAILED: {l.FailNote}" : ""))) +
+                $". Orders sent {(sentUtc - entryUtc).TotalMilliseconds:F1}ms after {def.Entry:hh\\:mm\\:ss}, " +
+                $"accepted in {(acceptedUtc - sentUtc).TotalMilliseconds:F0}ms.", StrategyLoggingLevel.Trading);
 
             if (s.Legs.All(l => l.EntryFailed))
             {
@@ -682,6 +751,7 @@ namespace strategyTesting
 
             if (!s.EntryResolved) ResolveEntry(s, nowUtc);
 
+            var protect = new List<Leg>();
             foreach (Leg leg in s.Legs)
             {
                 TrackProtective(s, leg, leg.Tp, nowUtc);
@@ -696,7 +766,7 @@ namespace strategyTesting
                 }
 
                 if (leg.CloseReason != null) ManageClose(s, leg, nowUtc);
-                else if (s.Closing == null && leg.HasPos) EnsureProtection(s, leg, nowUtc);
+                else if (s.Closing == null && leg.HasPos) protect.Add(leg);
 
                 // Side closed: its TP / backup stop must not fill later.
                 if (!leg.HasPos && leg.EntryQty > 0 && !IsWorking(leg.Entry))
@@ -705,6 +775,7 @@ namespace strategyTesting
                     CancelRef(leg.Backup, "side closed");
                 }
             }
+            if (protect.Count > 0) EnsureProtection(s, protect, nowUtc);
         }
 
         // Both market entries filled, or the fill timeout passed: decide what went in.
@@ -748,37 +819,49 @@ namespace strategyTesting
         }
 
         // Places the broker take profit (limit) and backup stop (stop) once the entry has filled.
-        private void EnsureProtection(Straddle s, Leg leg, DateTime nowUtc)
+        // All missing orders (both sides' TP and backup) are sent at the same time.
+        private void EnsureProtection(Straddle s, IList<Leg> legs, DateTime nowUtc)
         {
-            if (leg.EntryQty <= Eps || IsWorking(leg.Entry) && leg.EntryQty < leg.Qty - Eps) return;
-            if (leg.Tp != null && leg.Backup != null) return;
-            if (nowUtc < leg.ProtectNextUtc) return;
+            var jobs = new List<PlaceJob>();
+            var ready = new List<Leg>();
+            foreach (Leg leg in legs)
+            {
+                if (leg.EntryQty <= Eps || IsWorking(leg.Entry) && leg.EntryQty < leg.Qty - Eps) continue;
+                if (leg.Tp != null && leg.Backup != null) continue;
+                if (nowUtc < leg.ProtectNextUtc) continue;
+                Side exit = leg.Side == Side.Buy ? Side.Sell : Side.Buy;
+                double qty = Math.Abs(leg.Remaining);
+                if (leg.Tp == null)
+                    jobs.Add(new PlaceJob { S = s, Leg = leg, Role = Role.TakeProfit, Side = exit, Qty = qty, Type = OrderType.Limit, Price = TpPrice(s, leg) });
+                if (leg.Backup == null)
+                    jobs.Add(new PlaceJob { S = s, Leg = leg, Role = Role.Backup, Side = exit, Qty = qty, Type = OrderType.Stop, Price = BackupPrice(leg) });
+                ready.Add(leg);
+            }
+            if (jobs.Count == 0) return;
+            PlaceMany(jobs);
 
-            Side exit = leg.Side == Side.Buy ? Side.Sell : Side.Buy;
-            double qty = Math.Abs(leg.Remaining);
-            var failures = new List<string>();
-            if (leg.Tp == null)
+            foreach (Leg leg in ready)
             {
-                leg.Tp = Place(s, leg, Role.TakeProfit, exit, qty, OrderType.Limit, TpPrice(s, leg), null, out string err);
-                if (leg.Tp == null) failures.Add("take profit: " + err);
+                var failures = new List<string>();
+                foreach (PlaceJob j in jobs.Where(x => x.Leg == leg))
+                {
+                    if (j.Role == Role.TakeProfit) { if (j.Ref != null) leg.Tp = j.Ref; else failures.Add("take profit: " + j.Error); }
+                    else { if (j.Ref != null) leg.Backup = j.Ref; else failures.Add("backup stop: " + j.Error); }
+                }
+                if (failures.Count == 0)
+                {
+                    PlaceJob first = jobs.First(x => x.Leg == leg);
+                    Log($"{s.Def.Name} {leg.Name}: {first.Side} {first.Qty:G} {leg.Symbol.Name} take profit {TpPrice(s, leg)} and backup stop " +
+                        $"{BackupPrice(leg)} working.", StrategyLoggingLevel.Trading);
+                    continue;
+                }
+                leg.ProtectFailures++;
+                leg.ProtectNextUtc = nowUtc.AddSeconds(ProtectRetrySeconds);
+                if (leg.ProtectFailures == 1 || leg.ProtectFailures % 12 == 0)
+                    Log($"{s.Def.Name} {leg.Name}: order refused ({string.Join("; ", failures)}). Retrying every {ProtectRetrySeconds}s; " +
+                        "the bar-close stop still applies.", StrategyLoggingLevel.Error);
+                if (leg.ProtectFailures == 1) s.Notes.Add($"{leg.Name} refused: {string.Join("; ", failures)}");
             }
-            if (leg.Backup == null)
-            {
-                leg.Backup = Place(s, leg, Role.Backup, exit, qty, OrderType.Stop, BackupPrice(leg), null, out string err);
-                if (leg.Backup == null) failures.Add("backup stop: " + err);
-            }
-            if (failures.Count == 0)
-            {
-                Log($"{s.Def.Name} {leg.Name}: {exit} {qty:G} {leg.Symbol.Name} take profit {TpPrice(s, leg)} and backup stop " +
-                    $"{BackupPrice(leg)} working.", StrategyLoggingLevel.Trading);
-                return;
-            }
-            leg.ProtectFailures++;
-            leg.ProtectNextUtc = nowUtc.AddSeconds(ProtectRetrySeconds);
-            if (leg.ProtectFailures == 1 || leg.ProtectFailures % 12 == 0)
-                Log($"{s.Def.Name} {leg.Name}: order refused ({string.Join("; ", failures)}). Retrying every {ProtectRetrySeconds}s; " +
-                    "the bar-close stop still applies.", StrategyLoggingLevel.Error);
-            if (leg.ProtectFailures == 1) s.Notes.Add($"{leg.Name} refused: {string.Join("; ", failures)}");
         }
 
         // A TP / backup order that stops working without being cancelled by the strategy has filled
@@ -1114,7 +1197,12 @@ namespace strategyTesting
         private void OnTradeAdded(Trade trade)
         {
             if (trade == null || !IsOurAccount(trade.Account) || trade.Price <= 0 || trade.Quantity <= 0) return;
-            lock (_sync)
+            if (t_placingHelper) { _deferredTrades.Enqueue(trade); return; }
+            lock (_sync) HandleTrade(trade);
+        }
+
+        private void HandleTrade(Trade trade)
+        {
             {
                 if (trade.OrderId != null && _orders.TryGetValue(trade.OrderId, out OrderRef r))
                 {
@@ -1165,6 +1253,9 @@ namespace strategyTesting
                 UpdateExcursion(leg, price);
                 if (!synthetic)
                     Log($"{s.Def.Name} {leg.Name} entry fill: {side} {qty:G} {leg.Symbol.Name} @ {price}.", StrategyLoggingLevel.Trading);
+                // Fully filled: wake the fast loop to place the TP / backup now. Not placed from here,
+                // because this runs inside the platform's fill event.
+                if (leg.EntryQty >= leg.Qty - Eps) _wake.Set();
             }
             else
             {
@@ -1211,36 +1302,91 @@ namespace strategyTesting
         // Orders and positions
         // ------------------------------------------------------------------
 
+        private sealed class PlaceJob
+        {
+            public Straddle S;
+            public Leg Leg;
+            public Role Role;
+            public Side Side;
+            public double Qty;
+            public string Type;
+            public double Price = double.NaN;
+            public string Reason;
+            public PlaceOrderRequestParameters Request;
+            public TradingOperationResult Result;
+            public string Error = "";
+            public OrderRef Ref;
+        }
+
         private OrderRef Place(Straddle s, Leg leg, Role role, Side side, double qty, string orderType, double price, string reason, out string error)
         {
-            error = "";
-            var p = new PlaceOrderRequestParameters
-            {
-                Symbol = leg.Symbol,
-                Account = CurrentAccount,
-                Side = side,
-                Quantity = qty,
-                OrderTypeId = orderType,
-                TimeInForce = TimeInForce.Day,
-                Comment = $"STR{s.Def.Name.Replace(":", "")}_{leg.Name}_{(role == Role.Close ? reason : role.ToString().ToUpperInvariant())}"
-            };
-            if (orderType == OrderType.Limit) p.Price = price;
-            if (orderType == OrderType.Stop) p.TriggerPrice = price;
-
-            TradingOperationResult result = Core.Instance.PlaceOrder(p);
-            if (result.Status != TradingOperationResultStatus.Success || string.IsNullOrEmpty(result.OrderId))
-            {
-                error = result.Message ?? "order refused";
-                return null;
-            }
-            var r = new OrderRef
-            {
-                Id = result.OrderId, Straddle = s, Leg = leg, Role = role, Reason = reason,
-                Price = price, Qty = qty, PlacedUtc = DateTime.UtcNow
-            };
-            _orders[r.Id] = r;
-            return r;
+            var j = new PlaceJob { S = s, Leg = leg, Role = role, Side = side, Qty = qty, Type = orderType, Price = price, Reason = reason };
+            PlaceMany(new[] { j });
+            error = j.Error;
+            return j.Ref;
         }
+
+        // Sends the orders at the same time: PlaceOrder blocks until the broker answers (~40ms here),
+        // so one after the other would delay each later order by that much. The first goes out on this
+        // thread, the rest on their own threads. Called under _sync; the results are recorded here.
+        private void PlaceMany(IList<PlaceJob> jobs)
+        {
+            if (jobs.Count == 0) return;
+            foreach (PlaceJob j in jobs)
+            {
+                var p = new PlaceOrderRequestParameters
+                {
+                    Symbol = j.Leg.Symbol,
+                    Account = CurrentAccount,
+                    Side = j.Side,
+                    Quantity = j.Qty,
+                    OrderTypeId = j.Type,
+                    TimeInForce = TimeInForce.Day,
+                    Comment = $"STR{j.S.Def.Name.Replace(":", "")}_{j.Leg.Name}_{(j.Role == Role.Close ? j.Reason : j.Role.ToString().ToUpperInvariant())}"
+                };
+                if (j.Type == OrderType.Limit) p.Price = j.Price;
+                if (j.Type == OrderType.Stop) p.TriggerPrice = j.Price;
+                j.Request = p;
+            }
+
+            var others = new List<Task>();
+            for (int i = 1; i < jobs.Count; i++)
+            {
+                PlaceJob j = jobs[i];
+                others.Add(Task.Factory.StartNew(() => SendOrder(j, true), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default));
+            }
+            SendOrder(jobs[0], false);
+            Task.WaitAll(others.ToArray());
+
+            foreach (PlaceJob j in jobs)
+            {
+                if (j.Result == null || j.Result.Status != TradingOperationResultStatus.Success || string.IsNullOrEmpty(j.Result.OrderId))
+                {
+                    if (j.Error.Length == 0) j.Error = j.Result?.Message ?? "order refused";
+                    continue;
+                }
+                j.Ref = new OrderRef
+                {
+                    Id = j.Result.OrderId, Straddle = j.S, Leg = j.Leg, Role = j.Role, Reason = j.Reason,
+                    Price = j.Price, Qty = j.Qty, PlacedUtc = DateTime.UtcNow
+                };
+                _orders[j.Ref.Id] = j.Ref;
+            }
+            while (_deferredTrades.TryDequeue(out Trade t)) HandleTrade(t);
+        }
+
+        private static void SendOrder(PlaceJob j, bool helperThread)
+        {
+            t_placingHelper = helperThread;
+            try { j.Result = Core.Instance.PlaceOrder(j.Request); }
+            catch (Exception ex) { j.Error = "place order failed: " + ex.Message; }
+            finally { t_placingHelper = false; }
+        }
+
+        // Set on a helper thread while it is inside PlaceOrder. A fill reported on that thread is queued,
+        // not handled: the thread that started PlaceMany holds _sync and is waiting for this one.
+        [ThreadStatic] private static bool t_placingHelper;
+        private readonly System.Collections.Concurrent.ConcurrentQueue<Trade> _deferredTrades = new System.Collections.Concurrent.ConcurrentQueue<Trade>();
 
         private static Order FindOrder(string id) => Core.Instance.Orders.FirstOrDefault(o => o.Id == id);
 
