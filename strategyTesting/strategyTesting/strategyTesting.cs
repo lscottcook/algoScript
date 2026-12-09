@@ -136,6 +136,11 @@ namespace strategyTesting
         [InputParameter("Breakeven stop for the other side after a side stops out (ticks, BREAKEVEN_TICKS)", 21, -100000, 100000, 1, 0)]
         public int BreakevenTicks = 0;
 
+        // Account stop loss: no new straddle opens while the account balance is this many dollars or
+        // more below Starting Balance. Open straddles are managed as usual. 0 = off.
+        [InputParameter("Account stop loss: no new straddles at balance - Starting Balance <= -this ($, 0 = off)", 22, 0, 10000000, 1, 0)]
+        public double AccountStopLoss = 600;
+
         // ------------------------------------------------------------------
         // Constants
         // ------------------------------------------------------------------
@@ -374,8 +379,13 @@ namespace strategyTesting
                     (double.IsNaN(d.MinVolume) ? "" : $", skip if {VolumeSymbol.Name} 1-minute volume < {d.MinVolume:G}") +
                     (double.IsNaN(d.MinRangeTicks) ? "" : $", skip if {VolumeSymbol.Name} {d.RangeMinutes}-minute range < {d.MinRangeTicks:G}t"))) +
                 $". Stop {StopTicks}t on 1-minute bar close, backup broker stop {BackupTicks}t. " +
-                $"Tick value: {MicroSymbol.Name} ${TickValue(MicroSymbol):F2}, {MiniSymbol.Name} ${TickValue(MiniSymbol):F2}. Log: {_csvPath}.",
+                $"Tick value: {MicroSymbol.Name} ${TickValue(MicroSymbol):F2}, {MiniSymbol.Name} ${TickValue(MiniSymbol):F2}. Log: {_csvPath}. " +
+                (AccountStopLoss <= 0 ? "Account stop loss off." :
+                    $"Account stop loss: no new straddles at {StartingBalance - AccountStopLoss:F2} or below " +
+                    $"(Starting Balance {StartingBalance:F2} - {AccountStopLoss:F2}); balance now {CurrentAccount.Balance:F2}."),
                 StrategyLoggingLevel.Info);
+            if (AccountStopLoss > 0 && StartingBalance <= 0)
+                Log("Account stop loss is OFF: Starting Balance is not set.", StrategyLoggingLevel.Error);
         }
 
         private bool BuildSlots(out string error)
@@ -624,6 +634,11 @@ namespace strategyTesting
                     skip = "this leg still has a position or working order";
                 else if (!Core.Instance.Connections.All.Any(c => c.State == ConnectionState.Connected))
                     skip = "not connected";
+                else if (AccountStopHit(out string accountText))
+                {
+                    skip = "account stop loss: " + accountText;
+                    outcome = "ACCOUNT_STOP";
+                }
                 else if (!double.IsNaN(d.MinVolume) && double.IsNaN(filterVolume))
                 {
                     skip = $"volume filter: {VolumeSymbol.Name} volume {window} not measured (strategy not running for the whole minute)";
@@ -650,12 +665,24 @@ namespace strategyTesting
                 if (skip != null)
                 {
                     Log($"{d.Name} leg {outcome} at {nowEt:HH:mm:ss}: {skip}. {filterText}.",
-                        outcome == "LOW_VOLUME" || outcome == "LOW_RANGE" ? StrategyLoggingLevel.Trading : StrategyLoggingLevel.Error);
+                        outcome == "LOW_VOLUME" || outcome == "LOW_RANGE" || outcome == "ACCOUNT_STOP" ? StrategyLoggingLevel.Trading : StrategyLoggingLevel.Error);
                     WriteSkipRow(d, outcome, skip, nowEt, f);
                     continue;
                 }
                 Enter(d, nowUtc, nowEt, f, filterText);   // logs the filters after the orders are sent
             }
+        }
+
+        // True when the account balance is AccountStopLoss or more below Starting Balance.
+        private bool AccountStopHit(out string text)
+        {
+            text = "";
+            if (AccountStopLoss <= 0 || StartingBalance <= 0 || CurrentAccount == null) return false;
+            double balance = CurrentAccount.Balance;
+            if (double.IsNaN(balance) || balance <= 0) return false;
+            double change = balance - StartingBalance;
+            text = $"balance {balance:F2} is {change:F2} vs Starting Balance {StartingBalance:F2} (limit -{AccountStopLoss:F2})";
+            return change <= -AccountStopLoss + Eps;
         }
 
         private sealed class Filters
