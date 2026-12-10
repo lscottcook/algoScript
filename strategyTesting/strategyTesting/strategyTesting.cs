@@ -11,53 +11,31 @@ using TradingPlatform.BusinessLayer;
 namespace strategyTesting
 {
     /// <summary>
-    /// Micro / mini straddle, independent legs per day (ET). Defaults:
-    ///   09:30 leg: enter 09:30:00, flat 10:15, TP 85 ticks
-    ///   10:00 leg: enter 10:00:00, flat 10:15, TP 85 ticks
-    ///   02:01 leg: enter 02:01:00, flat 03:00, TP 100 ticks
-    ///   19:01 leg: enter 19:01:00, flat 20:00, TP 100 ticks, skipped if the minute before entry
-    ///              traded under 497 contracts (volume filter, see below)
-    ///   23:01 leg: enter 23:01:00, flat 00:00 (midnight), TP 100 ticks, no volume filter
-    /// A leg entering 09:30-16:00 ET uses the morning TP; any other leg uses the overnight TP.
-    /// Legs entering 18:00 or later trade Sunday-Thursday evenings (the Globex session that opens
-    /// at 18:00); all other legs trade Monday-Friday. A flat time of 00:00 means midnight.
+    /// Micro / mini scalping straddle, repeated through each session (ET). Default sessions:
+    ///   19:01-20:00, 23:01-00:00 (midnight), 01:01-02:00, 02:01-03:00.
+    /// Sessions starting 18:00 or later trade Sunday-Thursday evenings (the Globex session that opens
+    /// at 18:00); the others trade Monday-Friday. A flat time of 00:00 means midnight.
     ///
-    /// Volume filter: contracts traded in the 1 minute before entry (e.g. 19:00:00-19:01:00),
-    /// counted from the trade prints on the volume symbol (MNQ by default). A leg listed in the
-    /// minimum-volume input is skipped when that minute's volume is below its minimum, or when the
-    /// strategy was not running for the whole minute (volume not measured). The 1-minute volume of
-    /// both symbols is logged and written to the CSV for every leg.
+    /// Each straddle: market buy 10 micro (MNQ) + market sell 1 mini (NQ), sent at the same time.
+    /// The first straddle opens at the session start. All levels are measured from each side's actual
+    /// (average) entry fill.
+    ///   - Stop (tick-level): a trade print at or beyond entry -/+ STOP_TICKS closes that side at market.
+    ///     The other side stays open and becomes the winner.
+    ///   - Winner breakeven: from the moment the loser's stop triggers, a print at or beyond the
+    ///     winner's entry closes it at market.
+    ///   - Winner trail: the winner's best price is tracked from that moment. Once the best is
+    ///     TRAIL_ACTIVATE_TICKS in favour, a print TRAIL_TICKS back from the best closes it at market.
+    ///     Before that only the breakeven applies.
+    ///   - Flat time: whatever is open is closed at market; no new straddle opens after it.
+    ///   - Backup orders (fail-safe, server side): a STOP at entry -/+ BACKUP_STOP_TICKS and a LIMIT at
+    ///     entry +/- BACKUP_TP_TICKS on each side, placed as soon as the side has filled. They should
+    ///     not fill in normal operation and are cancelled as soon as their side is flat.
+    /// When both sides are out, the next straddle opens WAIT_SECONDS later, until the flat time.
+    /// One straddle at a time per session. If one side fails to fill, the side that filled is closed.
+    /// Account stop loss: no new straddle while the balance is that far below Starting Balance.
     ///
-    /// Range filter: high - low in ticks over the N minutes before entry, from the same trade prints.
-    /// Default 09:30=192:30: the 09:30 leg is skipped when the 09:00:00-09:29:59 range is under 192
-    /// ticks, or when the strategy was not running for that whole window.
-    /// Each leg is independent: one straddle per leg per day, and the 10:00 leg opens even if
-    /// the 09:30 leg is still open (their orders and positions are tracked separately).
-    ///
-    /// Each straddle: market buy 10 micro (MNQ) + market sell 1 mini (NQ), both at once.
-    /// If one side fails to fill, the side that filled is closed at once.
-    ///
-    /// Prices come from 1-minute bars built from the trade prints (the strategy only acts on bar
-    /// closes). Entry price = the 1-minute bar close at the entry time, i.e. the last trade before
-    /// it. TP and stops are measured from the actual entry fill (entry price until it is known):
-    ///   - Take profit: broker LIMIT order at entry +/- TP ticks.
-    ///   - Stop: strategy-managed. When a 1-minute bar closes 20+ ticks against the entry, that
-    ///     side alone is closed with a MARKET order (its TP is cancelled first). The other side
-    ///     is untouched. Rejected closes are retried every 5 s (every 30 s after 12 rejects).
-    ///   - Backup stop: broker STOP order at entry -/+ 175 ticks, placed with the TP. It sits on the
-    ///     server and is only the failure backup: it fills if the strategy dies (crash, disconnect)
-    ///     and price runs 175 ticks against. With the strategy running it should almost never fill.
-    ///   - Breakeven tighten: when one side exits by the bar-close stop or the backup stop, the other
-    ///     side's bar-close stop moves to BREAKEVEN_TICKS (default 0 = its entry fill) for bars closing
-    ///     after that exit. A take-profit or flat-time exit changes nothing. TP and backup orders are
-    ///     never changed.
-    /// When one side closes, its remaining TP / backup stop are cancelled.
-    /// At the flat time, the leg's working orders are cancelled and what is open is closed at market.
-    /// When both sides are closed, every working order of that leg is cancelled.
-    ///
-    /// Log: Downloads\Straddle_trades.csv, one row per leg per day, with the 1-minute volume before
-    /// entry and the slippage per side (entry: fill vs entry price; exit: fill vs the price that
-    /// triggered the exit). Nothing is saved between runs.
+    /// Fees for P&L: the per-side fee inputs per contract per fill (10 x 2 x $0.60 + 1 x 2 x $0.65
+    /// = $13.30 per straddle). Log: Downloads\Straddle_trades.csv, one row per straddle.
     /// </summary>
     public class strategyTesting : Strategy, ICurrentAccount
     {
@@ -83,84 +61,65 @@ namespace strategyTesting
         })]
         public int Direction = 0;
 
-        [InputParameter("Entry times (ET, comma separated)", 7)]
-        public string EntryTimesText = "09:30, 10:00, 02:01, 19:01, 23:01";
+        [InputParameter("Session start times (ET, comma separated)", 7)]
+        public string SessionStartsText = "19:01, 23:01, 01:01, 02:01";
 
+        // 00:00 = midnight at the end of the session's day.
+        [InputParameter("Session flat times (ET, same order as start times)", 8)]
+        public string SessionFlatsText = "20:00, 00:00, 02:00, 03:00";
 
-        // Label kept as before so saved settings still load (00:00 = midnight).
-        [InputParameter("Flat times (ET, same order as entry times)", 8)]
-        public string FlatTimesText = "10:15, 10:15, 03:00, 20:00, 00:00";
+        [InputParameter("Stop per side, tick-level (ticks, STOP_TICKS)", 9, 1, 100000, 1, 0)]
+        public int StopTicks = 10;
 
+        [InputParameter("Winner trail activates at (ticks in favour, TRAIL_ACTIVATE_TICKS)", 10, 1, 100000, 1, 0)]
+        public int TrailActivateTicks = 20;
 
-        [InputParameter("Stop - 1-minute bar close (ticks, STOP_TICKS)", 9, 1, 100000, 1, 0)]
-        public int StopTicks = 20;
+        [InputParameter("Winner trailing stop (ticks behind the best price, TRAIL_TICKS)", 11, 1, 100000, 1, 0)]
+        public int TrailTicks = 3;
 
-        [InputParameter("Take profit, legs 09:30-16:00 (ticks, TP_TICKS_MORNING)", 10, 1, 100000, 1, 0)]
-        public int TpTicksMorning = 85;
+        [InputParameter("Wait after a straddle closes before the next (seconds, WAIT_SECONDS)", 12, 0, 100000, 1, 0)]
+        public int WaitSeconds = 60;
 
-        [InputParameter("Take profit, other legs (ticks, TP_TICKS_OVERNIGHT)", 11, 1, 100000, 1, 0)]
-        public int TpTicksOvernight = 100;
+        [InputParameter("Backup broker stop (ticks against entry, BACKUP_STOP_TICKS)", 13, 1, 100000, 1, 0)]
+        public int BackupStopTicks = 175;
 
-        [InputParameter("Backup broker stop if the strategy fails (ticks, FAILURE_BACKUP_TICKS)", 14, 1, 100000, 1, 0)]
-        public int BackupTicks = 175;
+        [InputParameter("Backup broker take profit (ticks in favour, BACKUP_TP_TICKS)", 14, 1, 100000, 1, 0)]
+        public int BackupTakeProfitTicks = 175;
 
-        // Used for a fill only when the broker does not report a fee for it (none, or 0).
-        [InputParameter("Micro fee per side ($, when broker fee not reported)", 15, 0, 100, 0.01, 2)]
+        // P&L fees, per contract per fill. 10 x 2 x 0.60 + 1 x 2 x 0.65 = $13.30 per straddle.
+        [InputParameter("Micro fee per contract per side ($, for P&L)", 15, 0, 100, 0.01, 2)]
         public double MicroFeePerSide = 0.60;
 
-        [InputParameter("Mini fee per side ($, when broker fee not reported)", 16, 0, 100, 0.01, 2)]
+        [InputParameter("Mini fee per contract per side ($, for P&L)", 16, 0, 100, 0.01, 2)]
         public double MiniFeePerSide = 0.65;
-
-        [InputParameter("Starting Balance", 17)]
-        public double StartingBalance { get; set; }
-
-        // Hard skip: entry time = minimum contracts traded in the minute before entry.
-        [InputParameter("Minimum 1-minute volume before entry (entry=contracts, e.g. 19:01=497)", 18)]
-        public string MinVolumeText = "19:01=497";
-
-        [InputParameter("Volume / range filters measured on", 19, variants: new object[]
-        {
-            "Mini symbol (NQ)", 0,
-            "Micro symbol (MNQ)", 1
-        })]
-        public int VolumeSymbolChoice = 1;
-
-        // Hard skip: entry time = minimum high-low range (ticks) over the N minutes before entry.
-        // 09:30=192:30 skips 09:30 when the 09:00:00-09:29:59 range is under 192 ticks.
-        [InputParameter("Minimum range before entry (entry=ticks:minutes, e.g. 09:30=192:30)", 20)]
-        public string MinRangeText = "09:30=192:30";
-
-        // When one side exits at a loss (bar-close stop or backup stop), the other side's bar-close
-        // stop moves from STOP_TICKS to this many ticks against its entry fill (0 = the entry price).
-        [InputParameter("Breakeven stop for the other side after a side stops out (ticks, BREAKEVEN_TICKS)", 21, -100000, 100000, 1, 0)]
-        public int BreakevenTicks = 0;
 
         // Account stop loss: no new straddle opens while the account balance is this many dollars or
         // more below Starting Balance. Open straddles are managed as usual. 0 = off.
         [InputParameter("Account stop loss: no new straddles at balance - Starting Balance <= -this ($, 0 = off)", 22, 0, 10000000, 1, 0)]
         public double AccountStopLoss = 600;
 
+        [InputParameter("Starting Balance", 23)]
+        public double StartingBalance { get; set; }
+
         // ------------------------------------------------------------------
         // Constants
         // ------------------------------------------------------------------
 
         private const int TimerMs = 50;
-        // Entry trigger: sleep until this long before an entry time, then spin to the exact time.
+        // Entry trigger: sleep until this long before a scheduled time, then spin to the exact time.
         private static readonly TimeSpan EntrySpinLead = TimeSpan.FromMilliseconds(40);
-        private static readonly TimeSpan MorningFrom = new TimeSpan(9, 30, 0);
-        private static readonly TimeSpan MorningUntil = new TimeSpan(16, 0, 0);
-        // Legs entering from 18:00 belong to the evening session: Sunday-Thursday.
+        // Sessions starting from 18:00 belong to the evening Globex session: Sunday-Thursday.
         private static readonly TimeSpan EveningFrom = new TimeSpan(18, 0, 0);
-        // An entry is skipped if the strategy was not running within this long after its time.
+        // A session is skipped if the strategy was not running within this long after its start.
         private static readonly TimeSpan EntryLateLimit = TimeSpan.FromSeconds(60);
         // A side whose market entry has not filled by then counts as failed.
         private const int EntryFillTimeoutSeconds = 10;
         private const int ProtectRetrySeconds = 5;
-        // Strategy close orders (bar-close stop, flat time, failed entry): retry timing.
+        private const int NotConnectedRetrySeconds = 5;
+        // Strategy close orders: retry timing.
         private const int CloseRetrySeconds = 5;
         private const int CloseSlowAfterRejects = 12;
         private const int CloseSlowRetrySeconds = 30;
-        private const int CancelWaitMs = 1000;            // after cancelling a side's orders, before its market close
         // The broker does not always report every fill (seen 2026-12-01). When the account
         // position and the reported fills disagree this long, the account is trusted.
         private const int MismatchConfirmSeconds = 3;
@@ -180,7 +139,7 @@ namespace strategyTesting
             public Straddle Straddle;
             public Leg Leg;
             public Role Role;
-            public string Reason;        // close orders: BAR_STOP / FLAT_TIME / ENTRY_FAILED / EXCESS
+            public string Reason;        // close orders: STOP / BREAKEVEN / TRAIL / FLAT_TIME / ENTRY_FAILED / EXCESS
             public double Price, Qty, PosAtSend;
             public DateTime PlacedUtc, CancelUtc = DateTime.MinValue;
             public bool Seen, Gone;
@@ -195,8 +154,7 @@ namespace strategyTesting
             public Side Side;
             public int Dir => Side == Side.Buy ? 1 : -1;
             public double FeePerSide;
-            public int EstimatedFeeFills;
-            public double RefPrice = double.NaN;   // 1-minute bar close at the entry time
+            public double RefPrice = double.NaN;   // last trade price when the entry was sent (slippage reference)
             public double PosBefore;               // account position before the entry (missing-fill check)
             public OrderRef Entry, Tp, Backup, Close;
             public bool EntryFailed;
@@ -204,8 +162,8 @@ namespace strategyTesting
             // Reported fills. Pos is signed (+ long), Cash = -(signed qty * price) summed.
             public double Pos, Cash, EntryQty, EntryNotional, ExitQty, ExitNotional, Fees;
             public double EntryFill => EntryQty > 0 ? EntryNotional / EntryQty : double.NaN;
-            // Take profit, bar stop and backup are all measured from the actual (average) entry
-            // fill; the bar-close reference price is only a fallback until a fill is known.
+            // All levels are measured from the actual (average) entry fill; the reference price is
+            // only a fallback until a fill is known (log text only).
             public double BasePrice => double.IsNaN(EntryFill) ? RefPrice : EntryFill;
             public double ExitFill => ExitQty > 0 ? ExitNotional / ExitQty : double.NaN;
             // The account showed this side flat but the broker never reported every exit fill.
@@ -220,13 +178,12 @@ namespace strategyTesting
             public string ExitReason = "";
             public double MaeTicks = double.NaN, MfeTicks = double.NaN;
             public DateTime FirstEntryEt = DateTime.MinValue, FirstExitEt = DateTime.MinValue;
-            // Slippage. Close orders are measured from the price that triggered them (bar close,
-            // last price at flat time); TP / backup fills from their order price.
+            // Winner phase: set when the other side's stop triggers. Best = best trade price since.
+            public bool Winner, TrailOn;
+            public double Best = double.NaN;
+            // Slippage. Strategy closes are measured from their trigger level (stop, entry, trail
+            // level; last price at flat time); backup fills from their order price.
             public double CloseRefPrice = double.NaN;
-            // Breakeven tighten: after the other side stopped out, bars closing after TightFromUtc
-            // use TightStopTicks instead of STOP_TICKS (null = not tightened).
-            public int? TightStopTicks;
-            public DateTime TightFromUtc = DateTime.MaxValue;
             public double ExitSlipTickQty, ExitSlipQty;   // sum of (slip ticks * qty) over exit fills with a reference
             // Ticks worse than the reference: + = paid more / received less.
             public double EntrySlipTicks => double.IsNaN(EntryFill) || double.IsNaN(RefPrice) ? double.NaN
@@ -234,46 +191,30 @@ namespace strategyTesting
             public double ExitSlipTicks => ExitSlipQty > Eps ? ExitSlipTickQty / ExitSlipQty : double.NaN;
         }
 
-        // A daily leg definition: entry time, flat time, take profit.
-        private sealed class SlotDef
+        // A daily session: start, flat, and its state for the day it is running.
+        private sealed class SessionDef
         {
-            public string Name;          // "09:30", "10:00", "02:01", "19:01", "23:01"
-            public TimeSpan Entry, Flat;
-            public int TpTicks;
-            public double MinVolume = double.NaN;             // NaN = no volume filter
-            public double MinRangeTicks = double.NaN;         // NaN = no range filter
-            public int RangeMinutes;                          // range measured over this many minutes before entry
-            public DateTime HandledDay = DateTime.MinValue;   // ET date the entry time was reached
+            public string Name;          // "19:01", "23:01", "01:01", "02:01"
+            public TimeSpan Start, Flat;
+            public DateTime HandledDay = DateTime.MinValue;   // ET date the start time was reached
+            // Running session (ActiveDay = MinValue when not running).
+            public DateTime ActiveDay = DateTime.MinValue;
+            public DateTime FlatUtc, NextEntryUtc;
+            public int Count;                                  // straddles opened this session
+            public bool NotConnectedLogged;
         }
 
-        // One straddle: a leg's position on one day.
+        // One straddle within a session.
         private sealed class Straddle
         {
-            public SlotDef Def;
-            public DateTime DayEt, EnteredUtc, EnteredEt, EntryDeadlineUtc;
+            public SessionDef Def;
+            public int N;                // 1, 2, ... within the session
+            public string Tag => $"{Def.Name} #{N}";
+            public DateTime DayEt, FlatUtc, ScheduledUtc, EnteredUtc, EnteredEt, EntryDeadlineUtc;
             public bool EntryResolved;
-            public double MicroVolume = double.NaN, MiniVolume = double.NaN;   // contracts in the minute before entry
-            public double RangeTicks = double.NaN;                             // range filter value (legs with one)
-            public string Closing;       // FLAT_TIME / ENTRY_FAILED / STOPPED, null = not closing
+            public string Closing;       // FLAT_TIME / ENTRY_FAILED / NO_TRADE / STOPPED, null = not closing
             public readonly List<Leg> Legs = new List<Leg>();
             public readonly List<string> Notes = new List<string>();
-        }
-
-        // 1-minute bar built from trade prints, timed by the local clock.
-        private sealed class BarBuilder
-        {
-            public DateTime StartUtc = DateTime.MinValue;
-            public double Close = double.NaN;
-            public double LastPrice = double.NaN;   // latest trade print (exit reference at flat time)
-            public bool HasTrade;
-            public double Volume;                    // contracts traded in the current minute
-            public double High = double.NaN, Low = double.NaN;
-            public double LastClose = double.NaN;
-            public double LastVolume;                // contracts traded in the bar of LastCloseStartUtc
-            public DateTime LastCloseStartUtc = DateTime.MinValue;
-            // Closed bars' high / low by bar start (last few hours), for the range filter.
-            public readonly SortedDictionary<DateTime, (double High, double Low)> Recent =
-                new SortedDictionary<DateTime, (double High, double Low)>();
         }
 
         private sealed class SymbolCheck
@@ -284,25 +225,26 @@ namespace strategyTesting
 
         private readonly object _sync = new object();
         private bool _stopping, _ready;
-        private readonly List<SlotDef> _slots = new List<SlotDef>();
+        private readonly List<SessionDef> _sessions = new List<SessionDef>();
         private readonly List<Straddle> _open = new List<Straddle>();
         private readonly Dictionary<string, OrderRef> _orders = new Dictionary<string, OrderRef>();
-        private readonly Dictionary<string, BarBuilder> _bars = new Dictionary<string, BarBuilder>();
+        private readonly Dictionary<string, double> _last = new Dictionary<string, double>();   // last trade price by symbol id
         private readonly Dictionary<string, SymbolCheck> _checks = new Dictionary<string, SymbolCheck>();
         private double _cumulativePnl;
-        private DateTime _printsSinceUtc = DateTime.MaxValue;   // trade prints counted from here (volume is complete after)
         private string _csvPath;
         private System.Timers.Timer _timer;
-        // Fast loop: fires entries at the exact entry time and runs a step as soon as an entry fills.
+        // Fast loop: fires entries and flat times at the exact time, and runs a step as soon as an
+        // entry fills or a stop / breakeven / trail triggers.
         private Thread _fastThread;
         private readonly AutoResetEvent _wake = new AutoResetEvent(false);
 
         public strategyTesting()
         {
             Name = "strategyTesting";
-            Description = "Straddle: long micro / short mini at each entry time (default 19:01, 23:01, 02:01, 09:30, 10:00 ET), " +
-                          "broker TP limit, 175-tick broker backup stop (exit if the strategy fails), 20-tick stop on 1-minute bar closes, " +
-                          "flat at each leg's flat time, optional minimum 1-minute volume before entry (default 19:01 >= 497).";
+            Description = "Scalping straddle: long micro / short mini, repeated through each session " +
+                          "(default 19:01-20:00, 23:01-00:00, 01:01-02:00, 02:01-03:00 ET). 10-tick tick-level stop per side; " +
+                          "the remaining side gets a breakeven stop and a 3-tick trail from +20; next straddle 60 s after both are out. " +
+                          "175-tick broker backup stop and take profit on each side.";
         }
 
         // ------------------------------------------------------------------
@@ -317,11 +259,13 @@ namespace strategyTesting
             if (CurrentAccount == null) { Log("Account must be selected.", StrategyLoggingLevel.Error); return; }
             if (MicroSymbol == null || MiniSymbol == null) { Log("Micro and mini symbols must be selected.", StrategyLoggingLevel.Error); return; }
             if (MicroQty < 1 || MiniQty < 1) { Log("Quantities must be at least 1.", StrategyLoggingLevel.Error); return; }
-            if (StopTicks < 1 || TpTicksMorning < 1 || TpTicksOvernight < 1 || BackupTicks < 1)
-            { Log("Stop, take profit and backup stop must be at least 1 tick.", StrategyLoggingLevel.Error); return; }
-            if (BackupTicks <= StopTicks)
-                Log($"Backup stop ({BackupTicks}t) is not beyond the {StopTicks}-tick bar-close stop; it may fill first.", StrategyLoggingLevel.Error);
-            if (!BuildSlots(out string slotError)) { Log(slotError, StrategyLoggingLevel.Error); return; }
+            if (StopTicks < 1 || TrailActivateTicks < 1 || TrailTicks < 1 || BackupStopTicks < 1 || BackupTakeProfitTicks < 1 || WaitSeconds < 0)
+            { Log("Stop, trail and backup ticks must be at least 1, and the wait 0 or more seconds.", StrategyLoggingLevel.Error); return; }
+            if (BackupStopTicks <= StopTicks)
+                Log($"Backup stop ({BackupStopTicks}t) is not beyond the {StopTicks}-tick stop; it may fill first.", StrategyLoggingLevel.Error);
+            if (TrailTicks >= TrailActivateTicks)
+                Log($"Trail ({TrailTicks}t) is not inside the {TrailActivateTicks}-tick activation; it can close the winner below its entry.", StrategyLoggingLevel.Error);
+            if (!BuildSessions(out string sessionError)) { Log(sessionError, StrategyLoggingLevel.Error); return; }
 
             Symbol micro = Core.GetSymbol(MicroSymbol.CreateInfo());
             Symbol mini = Core.GetSymbol(MiniSymbol.CreateInfo());
@@ -342,23 +286,19 @@ namespace strategyTesting
             {
                 _open.Clear();
                 _orders.Clear();
-                _bars.Clear();
+                _last.Clear();
                 _checks.Clear();
                 _cumulativePnl = 0;
                 foreach (Symbol s in new[] { MicroSymbol, MiniSymbol })
-                {
-                    _bars[s.Id] = new BarBuilder();
                     _checks[s.Id] = new SymbolCheck();
-                }
-                // Entry times already past when the strategy starts are not traded today.
+                // Sessions whose start is already past when the strategy starts are not traded today.
                 DateTime nowEt = ToEastern(DateTime.UtcNow);
-                foreach (SlotDef d in _slots.Where(d => nowEt.TimeOfDay > d.Entry + EntryLateLimit))
+                foreach (SessionDef d in _sessions.Where(d => nowEt.TimeOfDay > d.Start + EntryLateLimit))
                     d.HandledDay = nowEt.Date;
             }
 
             Core.Instance.TradeAdded -= OnTradeAdded;
             Core.Instance.TradeAdded += OnTradeAdded;
-            lock (_sync) _printsSinceUtc = DateTime.UtcNow;
             foreach (Symbol s in new[] { MicroSymbol, MiniSymbol })
             {
                 s.NewLast -= OnNewLast;
@@ -373,11 +313,12 @@ namespace strategyTesting
             _fastThread.Start();
 
             Log($"Straddle started. {(Direction == 0 ? "BUY" : "SELL")} {MicroQty} {MicroSymbol.Name} / " +
-                $"{(Direction == 0 ? "SELL" : "BUY")} {MiniQty} {MiniSymbol.Name}. Legs (ET): " +
-                string.Join("; ", _slots.Select(d => $"{d.Name} enter {d.Entry:hh\\:mm\\:ss}, flat {d.Flat:hh\\:mm\\:ss}, TP {d.TpTicks}t" +
-                    (double.IsNaN(d.MinVolume) ? "" : $", skip if {VolumeSymbol.Name} 1-minute volume < {d.MinVolume:G}") +
-                    (double.IsNaN(d.MinRangeTicks) ? "" : $", skip if {VolumeSymbol.Name} {d.RangeMinutes}-minute range < {d.MinRangeTicks:G}t"))) +
-                $". Stop {StopTicks}t on 1-minute bar close, backup broker stop {BackupTicks}t. " +
+                $"{(Direction == 0 ? "SELL" : "BUY")} {MiniQty} {MiniSymbol.Name}. Sessions (ET): " +
+                string.Join("; ", _sessions.Select(d => $"{d.Name}-{FlatText(d.Flat)}")) +
+                $". Stop {StopTicks}t tick-level; winner breakeven at entry, {TrailTicks}t trail from +{TrailActivateTicks}t; " +
+                $"next straddle {WaitSeconds}s after both sides are out. Backup broker stop {BackupStopTicks}t and take profit {BackupTakeProfitTicks}t. " +
+                $"Fees ${MicroFeePerSide:F2} / ${MiniFeePerSide:F2} per contract per side " +
+                $"(${2 * (MicroQty * MicroFeePerSide + MiniQty * MiniFeePerSide):F2} per straddle). " +
                 $"Tick value: {MicroSymbol.Name} ${TickValue(MicroSymbol):F2}, {MiniSymbol.Name} ${TickValue(MiniSymbol):F2}. Log: {_csvPath}. " +
                 (AccountStopLoss <= 0 ? "Account stop loss off." :
                     $"Account stop loss: no new straddles at {StartingBalance - AccountStopLoss:F2} or below " +
@@ -387,78 +328,28 @@ namespace strategyTesting
                 Log("Account stop loss is OFF: Starting Balance is not set.", StrategyLoggingLevel.Error);
         }
 
-        private bool BuildSlots(out string error)
+        private bool BuildSessions(out string error)
         {
             error = "";
-            _slots.Clear();
-            string[] entries = SplitList(EntryTimesText), flats = SplitList(FlatTimesText);
-            if (entries.Length == 0) { error = "At least one entry time is needed."; return false; }
-            if (entries.Length != flats.Length) { error = $"{entries.Length} entry times but {flats.Length} flat times; they must pair up."; return false; }
-            for (int i = 0; i < entries.Length; i++)
+            _sessions.Clear();
+            string[] starts = SplitList(SessionStartsText), flats = SplitList(SessionFlatsText);
+            if (starts.Length == 0) { error = "At least one session start time is needed."; return false; }
+            if (starts.Length != flats.Length) { error = $"{starts.Length} session start times but {flats.Length} flat times; they must pair up."; return false; }
+            for (int i = 0; i < starts.Length; i++)
             {
-                if (!TryParseTime(entries[i], out TimeSpan entry)) { error = $"Entry time '{entries[i]}' is not HH:mm or HH:mm:ss."; return false; }
+                if (!TryParseTime(starts[i], out TimeSpan start)) { error = $"Session start '{starts[i]}' is not HH:mm or HH:mm:ss."; return false; }
                 if (!TryParseTime(flats[i], out TimeSpan flat)) { error = $"Flat time '{flats[i]}' is not HH:mm or HH:mm:ss."; return false; }
-                if (flat == TimeSpan.Zero) flat = TimeSpan.FromDays(1);   // 00:00 = midnight at the end of the entry day
-                if (flat <= entry) { error = $"Flat time {flats[i]} must be after entry time {entries[i]} (same ET day, or 00:00 for midnight)."; return false; }
-                string name = entry.ToString(entry.Seconds == 0 ? @"hh\:mm" : @"hh\:mm\:ss", CultureInfo.InvariantCulture);
-                if (_slots.Any(d => d.Entry == entry)) { error = $"Entry time {name} is listed twice."; return false; }
-                _slots.Add(new SlotDef
-                {
-                    Name = name,
-                    Entry = entry,
-                    Flat = flat,
-                    TpTicks = entry >= MorningFrom && entry < MorningUntil ? TpTicksMorning : TpTicksOvernight
-                });
+                if (flat == TimeSpan.Zero) flat = TimeSpan.FromDays(1);   // 00:00 = midnight at the end of the session's day
+                if (flat <= start) { error = $"Flat time {flats[i]} must be after start time {starts[i]} (same ET day, or 00:00 for midnight)."; return false; }
+                string name = start.ToString(start.Seconds == 0 ? @"hh\:mm" : @"hh\:mm\:ss", CultureInfo.InvariantCulture);
+                if (_sessions.Any(d => d.Start == start)) { error = $"Session start {name} is listed twice."; return false; }
+                _sessions.Add(new SessionDef { Name = name, Start = start, Flat = flat });
             }
-            _slots.Sort((a, b) => a.Entry.CompareTo(b.Entry));
-
-            // Minimum volume: "19:01=497, ..."
-            foreach (string item in SplitList(MinVolumeText))
-            {
-                string[] kv = item.Split('=');
-                if (kv.Length != 2 || !TryParseTime(kv[0], out TimeSpan t)
-                    || !double.TryParse(kv[1], NumberStyles.Float, CultureInfo.InvariantCulture, out double min) || min < 0)
-                { error = $"Minimum volume '{item}' is not entry=contracts (e.g. 19:01=497)."; return false; }
-                SlotDef d = _slots.FirstOrDefault(x => x.Entry == t);
-                if (d == null) { Log($"Minimum volume '{item}' ignored: {kv[0]} is not one of the entry times.", StrategyLoggingLevel.Info); continue; }
-                d.MinVolume = min;
-            }
-            // Minimum range: "09:30=192:30, ..." (ticks over the minutes before entry)
-            foreach (string item in SplitList(MinRangeText))
-            {
-                int eq = item.IndexOf('=');
-                string[] tm = eq > 0 ? item.Substring(eq + 1).Split(':') : new string[0];
-                if (eq <= 0 || tm.Length != 2 || !TryParseTime(item.Substring(0, eq), out TimeSpan t)
-                    || !double.TryParse(tm[0], NumberStyles.Float, CultureInfo.InvariantCulture, out double ticks) || ticks < 0
-                    || !int.TryParse(tm[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int minutes) || minutes < 1 || minutes > 120)
-                { error = $"Minimum range '{item}' is not entry=ticks:minutes (e.g. 09:30=192:30, 1-120 minutes)."; return false; }
-                SlotDef d = _slots.FirstOrDefault(x => x.Entry == t);
-                if (d == null) { Log($"Minimum range '{item}' ignored: {item.Substring(0, eq)} is not one of the entry times.", StrategyLoggingLevel.Info); continue; }
-                d.MinRangeTicks = ticks;
-                d.RangeMinutes = minutes;
-            }
+            _sessions.Sort((a, b) => a.Start.CompareTo(b.Start));
             return true;
         }
 
-        private Symbol VolumeSymbol => VolumeSymbolChoice == 1 ? MicroSymbol : MiniSymbol;
-
-        // Contracts traded on a symbol in the minute starting at minuteUtc (NaN = not fully observed).
-        private double MinuteVolume(Symbol symbol, DateTime minuteUtc)
-        {
-            if (_printsSinceUtc > minuteUtc) return double.NaN;
-            BarBuilder b = _bars[symbol.Id];
-            if (b.LastCloseStartUtc == minuteUtc) return b.LastVolume;
-            return b.LastCloseStartUtc > minuteUtc ? double.NaN : 0;   // no trades in that minute
-        }
-
-        // High - low in ticks over [fromUtc, toUtc) from closed 1-minute bars (NaN = not fully observed / no trades).
-        private double RangeTicks(Symbol symbol, DateTime fromUtc, DateTime toUtc)
-        {
-            if (_printsSinceUtc > fromUtc) return double.NaN;
-            var bars = _bars[symbol.Id].Recent.Where(kv => kv.Key >= fromUtc && kv.Key < toUtc).Select(kv => kv.Value).ToList();
-            if (bars.Count == 0) return double.NaN;
-            return (bars.Max(x => x.High) - bars.Min(x => x.Low)) / symbol.TickSize;
-        }
+        private static string FlatText(TimeSpan flat) => flat >= TimeSpan.FromDays(1) ? "00:00" : flat.ToString(@"hh\:mm", CultureInfo.InvariantCulture);
 
         private static string[] SplitList(string text) =>
             (text ?? "").Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries);
@@ -542,8 +433,8 @@ namespace strategyTesting
             }
         }
 
-        // Runs entries at the exact entry time (the timer alone can be up to TimerMs late) and runs a
-        // step straight after an entry fill so the TP / backup orders go out without waiting for the timer.
+        // Runs entries and flat times at the exact time (the timer alone can be up to TimerMs late),
+        // and runs a step at once when woken (entry fill, stop / breakeven / trail trigger).
         private void FastLoop()
         {
             DateTime lastFiredUtc = DateTime.MinValue;
@@ -551,7 +442,7 @@ namespace strategyTesting
             {
                 try
                 {
-                    DateTime target = NextEntryUtc(lastFiredUtc);
+                    DateTime target = NextScheduledUtc(lastFiredUtc);
                     TimeSpan wait = target == DateTime.MaxValue ? TimeSpan.FromSeconds(1) : target - DateTime.UtcNow - EntrySpinLead;
                     if (wait > TimeSpan.Zero)
                     {
@@ -567,108 +458,99 @@ namespace strategyTesting
             }
         }
 
-        // The next entry time (UTC) after afterUtc that has not been handled yet; MaxValue if none.
-        private DateTime NextEntryUtc(DateTime afterUtc)
+        // The next time (UTC) after afterUtc that something is scheduled: a session start not handled yet,
+        // the next straddle of a running session, or an open straddle's flat time. MaxValue if none.
+        private DateTime NextScheduledUtc(DateTime afterUtc)
         {
             lock (_sync)
             {
                 DateTime nowEt = ToEastern(DateTime.UtcNow), best = DateTime.MaxValue;
+                void Consider(DateTime t) { if (t > afterUtc && t < best) best = t; }
                 for (int day = 0; day <= 1; day++)
                 {
                     DateTime dateEt = nowEt.Date.AddDays(day);
-                    foreach (SlotDef d in _slots)
-                    {
-                        if (d.HandledDay == dateEt || !IsTradingDay(dateEt, d.Entry)) continue;
-                        DateTime t = EasternToUtc(dateEt + d.Entry);
-                        if (t > afterUtc && t < best) best = t;
-                    }
+                    foreach (SessionDef d in _sessions)
+                        if (d.HandledDay != dateEt && IsTradingDay(dateEt, d.Start))
+                            Consider(EasternToUtc(dateEt + d.Start));
                 }
+                foreach (SessionDef d in _sessions)
+                    if (d.ActiveDay != DateTime.MinValue && !_open.Any(s => s.Def == d) && d.NextEntryUtc < d.FlatUtc)
+                        Consider(d.NextEntryUtc);
+                foreach (Straddle s in _open)
+                    if (s.Closing == null) Consider(s.FlatUtc);
                 return best;
             }
         }
 
         private void Step(DateTime nowUtc)
         {
-            // Close any finished 1-minute bar first, so an entry at hh:mm:00 uses the bar that just closed.
-            foreach (Symbol s in new[] { MicroSymbol, MiniSymbol }) RollBar(s, nowUtc);
-
             DateTime nowEt = ToEastern(nowUtc);
-            TryEntries(nowUtc, nowEt);
-            foreach (Straddle s in _open.ToList()) Manage(s, nowUtc, nowEt);
+            RunSessions(nowUtc, nowEt);
+            foreach (Straddle s in _open.ToList()) Manage(s, nowUtc);
             foreach (Symbol s in new[] { MicroSymbol, MiniSymbol }) Reconcile(s, nowUtc);
             foreach (Straddle s in _open.ToList())
                 if (IsFinished(s)) Finish(s, s.Closing ?? "CLOSED");
         }
 
-        private void TryEntries(DateTime nowUtc, DateTime nowEt)
+        // Starts sessions at their start time, then opens straddles one at a time until the flat time.
+        private void RunSessions(DateTime nowUtc, DateTime nowEt)
         {
             TimeSpan tod = nowEt.TimeOfDay;
-            foreach (SlotDef d in _slots)
+            foreach (SessionDef d in _sessions)
             {
-                if (d.HandledDay == nowEt.Date || tod < d.Entry) continue;
-                d.HandledDay = nowEt.Date;
-                if (!IsTradingDay(nowEt.Date, d.Entry)) continue;
-
-                // Filters: measured from the trade prints before the entry time.
-                DateTime entryUtc = EasternToUtc(nowEt.Date + d.Entry);
-                DateTime minuteUtc = FloorMinute(entryUtc).AddMinutes(-1);
-                var f = new Filters
+                // Session start.
+                if (d.HandledDay != nowEt.Date && tod >= d.Start)
                 {
-                    MicroVolume = MinuteVolume(MicroSymbol, minuteUtc),
-                    MiniVolume = MinuteVolume(MiniSymbol, minuteUtc),
-                    RangeTicks = double.IsNaN(d.MinRangeTicks) ? double.NaN
-                        : RangeTicks(VolumeSymbol, FloorMinute(entryUtc).AddMinutes(-d.RangeMinutes), FloorMinute(entryUtc))
-                };
-                double filterVolume = VolumeSymbolChoice == 1 ? f.MicroVolume : f.MiniVolume;
-                string window = $"{ToEastern(minuteUtc):HH:mm:ss}-{ToEastern(minuteUtc.AddMinutes(1)):HH:mm:ss}";
-                string rangeWindow = $"{ToEastern(FloorMinute(entryUtc).AddMinutes(-d.RangeMinutes)):HH:mm}-{ToEastern(FloorMinute(entryUtc).AddMinutes(-1)):HH:mm}";
-
-                string skip = null, outcome = "SKIPPED";
-                if (tod >= d.Flat || tod > d.Entry + EntryLateLimit)
-                {
-                    skip = $"strategy was not running at the {d.Entry:hh\\:mm\\:ss} entry time";
-                    outcome = "MISSED";
-                }
-                else if (_open.Any(s => s.Def == d))
-                    skip = "this leg still has a position or working order";
-                else if (!Core.Instance.Connections.All.Any(c => c.State == ConnectionState.Connected))
-                    skip = "not connected";
-                else if (AccountStopHit(out string accountText))
-                {
-                    skip = "account stop loss: " + accountText;
-                    outcome = "ACCOUNT_STOP";
-                }
-                else if (!double.IsNaN(d.MinVolume) && double.IsNaN(filterVolume))
-                {
-                    skip = $"volume filter: {VolumeSymbol.Name} volume {window} not measured (strategy not running for the whole minute)";
-                    outcome = "LOW_VOLUME";
-                }
-                else if (!double.IsNaN(d.MinVolume) && filterVolume < d.MinVolume)
-                {
-                    skip = $"volume filter: {VolumeSymbol.Name} {filterVolume:G} contracts {window} < {d.MinVolume:G}";
-                    outcome = "LOW_VOLUME";
-                }
-                else if (!double.IsNaN(d.MinRangeTicks) && double.IsNaN(f.RangeTicks))
-                {
-                    skip = $"range filter: {VolumeSymbol.Name} {rangeWindow} range not measured (strategy not running for the whole window)";
-                    outcome = "LOW_RANGE";
-                }
-                else if (!double.IsNaN(d.MinRangeTicks) && f.RangeTicks < d.MinRangeTicks)
-                {
-                    skip = $"range filter: {VolumeSymbol.Name} {rangeWindow} range {f.RangeTicks:F0} ticks < {d.MinRangeTicks:G}";
-                    outcome = "LOW_RANGE";
+                    d.HandledDay = nowEt.Date;
+                    if (IsTradingDay(nowEt.Date, d.Start))
+                    {
+                        if (tod >= d.Flat || tod > d.Start + EntryLateLimit)
+                        {
+                            string why = $"strategy was not running at the {d.Start:hh\\:mm\\:ss} session start";
+                            Log($"{d.Name} session MISSED at {nowEt:HH:mm:ss}: {why}.", StrategyLoggingLevel.Error);
+                            WriteSkipRow(d, 0, "MISSED", why, nowEt);
+                        }
+                        else
+                        {
+                            d.ActiveDay = nowEt.Date;
+                            d.FlatUtc = EasternToUtc(nowEt.Date + d.Flat);
+                            d.NextEntryUtc = EasternToUtc(nowEt.Date + d.Start);
+                            d.Count = 0;
+                            d.NotConnectedLogged = false;
+                            Log($"{d.Name} session started (flat {FlatText(d.Flat)} ET).", StrategyLoggingLevel.Trading);
+                        }
+                    }
                 }
 
-                string filterText = $"1-minute volume {window}: {MicroSymbol.Name} {Fmt(f.MicroVolume, "G")}, {MiniSymbol.Name} {Fmt(f.MiniVolume, "G")}" +
-                    (double.IsNaN(d.MinRangeTicks) ? "" : $"; {VolumeSymbol.Name} {rangeWindow} range {Fmt(f.RangeTicks, "F0")} ticks");
-                if (skip != null)
+                if (d.ActiveDay == DateTime.MinValue) continue;
+                if (nowUtc >= d.FlatUtc || d.NextEntryUtc >= d.FlatUtc)
                 {
-                    Log($"{d.Name} leg {outcome} at {nowEt:HH:mm:ss}: {skip}. {filterText}.",
-                        outcome == "LOW_VOLUME" || outcome == "LOW_RANGE" || outcome == "ACCOUNT_STOP" ? StrategyLoggingLevel.Trading : StrategyLoggingLevel.Error);
-                    WriteSkipRow(d, outcome, skip, nowEt, f);
+                    if (!_open.Any(s => s.Def == d))
+                    {
+                        Log($"{d.Name} session ended: {d.Count} straddle(s).", StrategyLoggingLevel.Trading);
+                        d.ActiveDay = DateTime.MinValue;
+                    }
                     continue;
                 }
-                Enter(d, nowUtc, nowEt, f, filterText);   // logs the filters after the orders are sent
+                if (_open.Any(s => s.Def == d) || nowUtc < d.NextEntryUtc) continue;
+
+                if (!Core.Instance.Connections.All.Any(c => c.State == ConnectionState.Connected))
+                {
+                    if (!d.NotConnectedLogged) Log($"{d.Name} session: not connected; retrying every {NotConnectedRetrySeconds}s.", StrategyLoggingLevel.Error);
+                    d.NotConnectedLogged = true;
+                    d.NextEntryUtc = nowUtc.AddSeconds(NotConnectedRetrySeconds);
+                    continue;
+                }
+                d.NotConnectedLogged = false;
+                if (AccountStopHit(out string accountText))
+                {
+                    string why = "account stop loss: " + accountText;
+                    Log($"{d.Name} session stopped at {nowEt:HH:mm:ss}: {why}. No more straddles this session.", StrategyLoggingLevel.Trading);
+                    WriteSkipRow(d, d.Count + 1, "ACCOUNT_STOP", why, nowEt);
+                    d.ActiveDay = DateTime.MinValue;
+                    continue;
+                }
+                Enter(d, nowUtc, nowEt);
             }
         }
 
@@ -684,27 +566,23 @@ namespace strategyTesting
             return change <= -AccountStopLoss + Eps;
         }
 
-        private sealed class Filters
-        {
-            public double MicroVolume = double.NaN, MiniVolume = double.NaN, RangeTicks = double.NaN;
-        }
-
         // ------------------------------------------------------------------
         // Entry
         // ------------------------------------------------------------------
 
-        private void Enter(SlotDef def, DateTime nowUtc, DateTime nowEt, Filters f, string filterText)
+        private void Enter(SessionDef def, DateTime nowUtc, DateTime nowEt)
         {
+            def.Count++;
             var s = new Straddle
             {
                 Def = def,
-                DayEt = nowEt.Date,
+                N = def.Count,
+                DayEt = def.ActiveDay,
+                FlatUtc = def.FlatUtc,
+                ScheduledUtc = def.NextEntryUtc,
                 EnteredUtc = nowUtc,
                 EnteredEt = nowEt,
-                EntryDeadlineUtc = nowUtc.AddSeconds(EntryFillTimeoutSeconds),
-                MicroVolume = f.MicroVolume,
-                MiniVolume = f.MiniVolume,
-                RangeTicks = f.RangeTicks
+                EntryDeadlineUtc = nowUtc.AddSeconds(EntryFillTimeoutSeconds)
             };
             Side microSide = Direction == 0 ? Side.Buy : Side.Sell;
             Side miniSide = microSide == Side.Buy ? Side.Sell : Side.Buy;
@@ -713,15 +591,7 @@ namespace strategyTesting
 
             foreach (Leg leg in s.Legs)
             {
-                BarBuilder bar = _bars[leg.Symbol.Id];
-                leg.RefPrice = bar.LastClose;
-                if (double.IsNaN(leg.RefPrice))
-                {
-                    leg.RefPrice = leg.Symbol.Last;
-                    s.Notes.Add($"{leg.Name}: no 1-minute bar close yet, last price used as entry price");
-                }
-                else if (bar.LastCloseStartUtc < FloorMinute(nowUtc).AddMinutes(-1))
-                    s.Notes.Add($"{leg.Name}: no trades in the minute before entry, bar close of {ToEastern(bar.LastCloseStartUtc):HH:mm} used");
+                leg.RefPrice = LastPrice(leg.Symbol);
                 leg.PosBefore = NetPosition(leg.Symbol);
             }
             // Both market orders go out at the same time (PlaceOrder waits for the broker's reply).
@@ -740,13 +610,9 @@ namespace strategyTesting
                 if (j.Ref == null) { j.Leg.EntryFailed = true; j.Leg.FailNote = j.Error; }
             }
 
-            DateTime entryUtc = EasternToUtc(nowEt.Date + def.Entry);
-            Log($"{def.Name} leg filters: {filterText}.", StrategyLoggingLevel.Trading);
-            Log($"{def.Name} leg ENTERED (flat {def.Flat:hh\\:mm\\:ss} ET): " + string.Join(", ", s.Legs.Select(l =>
-                    $"{l.Side} {l.Qty} {l.Symbol.Name} entry price {Fmt(l.RefPrice, "G10")} " +
-                    $"(TP {Fmt(TpPrice(s, l), "G10")}, bar stop {Fmt(StopPrice(l), "G10")}, backup {Fmt(BackupPrice(l), "G10")})" +
-                    (l.EntryFailed ? $" FAILED: {l.FailNote}" : ""))) +
-                $". Orders sent {(sentUtc - entryUtc).TotalMilliseconds:F1}ms after {def.Entry:hh\\:mm\\:ss}, " +
+            Log($"{s.Tag} ENTERED (flat {FlatText(def.Flat)} ET): " + string.Join(", ", s.Legs.Select(l =>
+                    $"{l.Side} {l.Qty} {l.Symbol.Name} last {Fmt(l.RefPrice, "G10")}" + (l.EntryFailed ? $" FAILED: {l.FailNote}" : ""))) +
+                $". Orders sent {(sentUtc - s.ScheduledUtc).TotalMilliseconds:F1}ms after {ToEastern(s.ScheduledUtc):HH:mm:ss}, " +
                 $"accepted in {(acceptedUtc - sentUtc).TotalMilliseconds:F0}ms.", StrategyLoggingLevel.Trading);
 
             if (s.Legs.All(l => l.EntryFailed))
@@ -754,26 +620,94 @@ namespace strategyTesting
                 s.EntryResolved = true;
                 s.Notes.Add("both entry orders failed: " + string.Join("; ", s.Legs.Select(l => $"{l.Name} {l.FailNote}")));
                 WriteRow(s, "NO_TRADE", double.NaN, 0, double.NaN);
+                def.NextEntryUtc = nowUtc.AddSeconds(WaitSeconds);
                 return;
             }
             _open.Add(s);
             if (s.Legs.Any(l => l.EntryFailed))
                 BeginClosing(s, "ENTRY_FAILED", "one entry order failed: " +
-                    string.Join("; ", s.Legs.Where(l => l.EntryFailed).Select(l => $"{l.Name} {l.FailNote}")), nowUtc);
+                    string.Join("; ", s.Legs.Where(l => l.EntryFailed).Select(l => $"{l.Name} {l.FailNote}")));
         }
 
-        private double TpPrice(Straddle s, Leg l) => RoundTick(l.Symbol, l.BasePrice + l.Dir * s.Def.TpTicks * l.Symbol.TickSize);
-        private double StopPrice(Leg l) => RoundTick(l.Symbol, l.BasePrice - l.Dir * StopTicks * l.Symbol.TickSize);
-        private double BackupPrice(Leg l) => RoundTick(l.Symbol, l.BasePrice - l.Dir * BackupTicks * l.Symbol.TickSize);
+        private double LastPrice(Symbol symbol) =>
+            _last.TryGetValue(symbol.Id, out double p) && p > 0 ? p : symbol.Last;
+
+        private double Level(Leg l, double ticksInFavour) => l.BasePrice + l.Dir * ticksInFavour * l.Symbol.TickSize;
+        private double BackupTpPrice(Leg l) => RoundTick(l.Symbol, Level(l, BackupTakeProfitTicks));
+        private double BackupStopPrice(Leg l) => RoundTick(l.Symbol, Level(l, -BackupStopTicks));
+
+        // ------------------------------------------------------------------
+        // Stop, breakeven and trailing stop (tick-level, on every trade print)
+        // ------------------------------------------------------------------
+
+        //   Before either side is out: a print at or beyond entry -/+ STOP_TICKS closes that side (STOP);
+        //   the other side becomes the winner.
+        //   Winner: best price tracked from then on. While the best is under TRAIL_ACTIVATE_TICKS in
+        //   favour, a print at or beyond the entry closes it (BREAKEVEN). From then on, a print
+        //   TRAIL_TICKS back from the best closes it (TRAIL).
+        //   Levels are measured from the side's average entry fill, not rounded to the tick.
+        private void CheckExit(Straddle s, Leg leg, double price)
+        {
+            if (s.Closing != null || leg.CloseReason != null || leg.Remaining * leg.Dir <= Eps || double.IsNaN(leg.EntryFill)) return;
+            double tick = leg.Symbol.TickSize, entry = leg.EntryFill;
+            double favour = (price - entry) * leg.Dir / tick;
+
+            if (!leg.Winner)
+            {
+                if (favour <= -StopTicks + 1e-6)
+                {
+                    Trigger(s, leg, "STOP", Level(leg, -StopTicks), price);
+                    foreach (Leg other in s.Legs.Where(l => l != leg)) MakeWinner(s, other, $"{leg.Name} stopped out");
+                }
+                return;
+            }
+
+            if (double.IsNaN(leg.Best) || (leg.Dir > 0 ? price > leg.Best : price < leg.Best)) leg.Best = price;
+            double bestFavour = (leg.Best - entry) * leg.Dir / tick;
+            if (bestFavour >= TrailActivateTicks - 1e-6)
+            {
+                double level = leg.Best - leg.Dir * TrailTicks * tick;
+                if (!leg.TrailOn)
+                {
+                    leg.TrailOn = true;
+                    Log($"{s.Tag} {leg.Name}: +{bestFavour:F0} ticks; {TrailTicks}-tick trail active (level {Fmt(level, "G10")}).", StrategyLoggingLevel.Trading);
+                }
+                if ((price - level) * leg.Dir <= 1e-9) Trigger(s, leg, "TRAIL", level, price);
+            }
+            else if (favour <= 1e-6)
+                Trigger(s, leg, "BREAKEVEN", entry, price);
+        }
+
+        // The other side's stop triggered (or it went out by the backup stop): this side is the winner.
+        private void MakeWinner(Straddle s, Leg leg, string why)
+        {
+            // A side still filling becomes the winner too; one already out or failed does not.
+            if (leg.Winner || leg.CloseReason != null || leg.EntryFailed || !leg.HasPos && !IsWorking(leg.Entry)) return;
+            leg.Winner = true;
+            leg.Best = LastPrice(leg.Symbol);
+            if (double.IsNaN(leg.Best) || leg.Best <= 0) leg.Best = leg.EntryFill;
+            Log($"{s.Tag} {leg.Name}: {why}; winner stop at its entry {Fmt(leg.EntryFill, "G10")}, " +
+                $"{TrailTicks}-tick trail from +{TrailActivateTicks} ticks (best so far {Fmt(leg.Best, "G10")}).", StrategyLoggingLevel.Trading);
+            CheckExit(s, leg, leg.Best);
+        }
+
+        private void Trigger(Straddle s, Leg leg, string reason, double level, double price)
+        {
+            leg.CloseReason = reason;
+            leg.CloseRefPrice = level;
+            Log($"{s.Tag} {leg.Name} {reason}: {leg.Symbol.Name} traded {price} (level {Fmt(level, "G10")}, entry fill {Fmt(leg.EntryFill, "G10")}). " +
+                $"Closing {leg.Remaining:G} at market.", StrategyLoggingLevel.Trading);
+            _wake.Set();   // the fast loop sends the close at once (not from inside the price event)
+        }
 
         // ------------------------------------------------------------------
         // Managing an open straddle
         // ------------------------------------------------------------------
 
-        private void Manage(Straddle s, DateTime nowUtc, DateTime nowEt)
+        private void Manage(Straddle s, DateTime nowUtc)
         {
-            if (s.Closing == null && (nowEt.TimeOfDay >= s.Def.Flat || nowEt.Date != s.DayEt))
-                BeginClosing(s, "FLAT_TIME", $"flat time {s.Def.Flat:hh\\:mm\\:ss}", nowUtc);
+            if (s.Closing == null && nowUtc >= s.FlatUtc)
+                BeginClosing(s, "FLAT_TIME", $"flat time {FlatText(s.Def.Flat)}");
 
             if (!s.EntryResolved) ResolveEntry(s, nowUtc);
 
@@ -783,18 +717,18 @@ namespace strategyTesting
                 TrackProtective(s, leg, leg.Tp, nowUtc);
                 TrackProtective(s, leg, leg.Backup, nowUtc);
 
-                // Over-filled (e.g. the backup stop and a strategy close both filled): close the excess.
+                // Over-filled (e.g. a backup order and a strategy close both filled): close the excess.
                 if (leg.Remaining * leg.Dir < -Eps && leg.CloseReason == null && !IsWorking(leg.Entry))
                 {
                     leg.CloseReason = "EXCESS";
-                    Log($"{s.Def.Name} {leg.Name}: position is {leg.Remaining:G} against the entry side; closing the excess.",
+                    Log($"{s.Tag} {leg.Name}: position is {leg.Remaining:G} against the entry side; closing the excess.",
                         StrategyLoggingLevel.Error);
                 }
 
                 if (leg.CloseReason != null) ManageClose(s, leg, nowUtc);
                 else if (s.Closing == null && leg.HasPos) protect.Add(leg);
 
-                // Side closed: its TP / backup stop must not fill later.
+                // Side closed: its backup orders must not fill later.
                 if (!leg.HasPos && leg.EntryQty > 0 && !IsWorking(leg.Entry))
                 {
                     CancelRef(leg.Tp, "side closed");
@@ -818,10 +752,10 @@ namespace strategyTesting
                 if (leg.EntryQty <= Eps && !IsWorking(leg.Entry) && Math.Abs(moved - leg.Qty) < Eps)
                 {
                     // The account took the position but the broker never reported the fill.
-                    ApplyFill(s, leg, leg.Entry, leg.Side, leg.Qty, leg.RefPrice, DateTime.UtcNow, double.NaN, true);
-                    s.Notes.Add($"{leg.Name}: entry fill not reported; account shows {leg.Qty}, entry price used");
-                    Log($"{s.Def.Name} {leg.Name}: entry fill not reported but the account position moved by {leg.Qty}; " +
-                        "using the entry price.", StrategyLoggingLevel.Error);
+                    ApplyFill(s, leg, leg.Entry, leg.Side, leg.Qty, leg.RefPrice, DateTime.UtcNow, true);
+                    s.Notes.Add($"{leg.Name}: entry fill not reported; account shows {leg.Qty}, last price used");
+                    Log($"{s.Tag} {leg.Name}: entry fill not reported but the account position moved by {leg.Qty}; " +
+                        "using the last price.", StrategyLoggingLevel.Error);
                 }
                 else if (leg.EntryQty <= Eps)
                 {
@@ -841,11 +775,11 @@ namespace strategyTesting
             }
             else if (s.Legs.Any(l => l.EntryFailed) && s.Closing == null)
                 BeginClosing(s, "ENTRY_FAILED", "entry did not fill: " +
-                    string.Join("; ", s.Legs.Where(l => l.EntryFailed).Select(l => $"{l.Name} {l.FailNote}")), nowUtc);
+                    string.Join("; ", s.Legs.Where(l => l.EntryFailed).Select(l => $"{l.Name} {l.FailNote}")));
         }
 
-        // Places the broker take profit (limit) and backup stop (stop) once the entry has filled.
-        // All missing orders (both sides' TP and backup) are sent at the same time.
+        // Places the broker backup take profit (limit) and backup stop (stop) once the side has filled.
+        // All missing orders (both sides) are sent at the same time.
         private void EnsureProtection(Straddle s, IList<Leg> legs, DateTime nowUtc)
         {
             var jobs = new List<PlaceJob>();
@@ -858,9 +792,9 @@ namespace strategyTesting
                 Side exit = leg.Side == Side.Buy ? Side.Sell : Side.Buy;
                 double qty = Math.Abs(leg.Remaining);
                 if (leg.Tp == null)
-                    jobs.Add(new PlaceJob { S = s, Leg = leg, Role = Role.TakeProfit, Side = exit, Qty = qty, Type = OrderType.Limit, Price = TpPrice(s, leg) });
+                    jobs.Add(new PlaceJob { S = s, Leg = leg, Role = Role.TakeProfit, Side = exit, Qty = qty, Type = OrderType.Limit, Price = BackupTpPrice(leg) });
                 if (leg.Backup == null)
-                    jobs.Add(new PlaceJob { S = s, Leg = leg, Role = Role.Backup, Side = exit, Qty = qty, Type = OrderType.Stop, Price = BackupPrice(leg) });
+                    jobs.Add(new PlaceJob { S = s, Leg = leg, Role = Role.Backup, Side = exit, Qty = qty, Type = OrderType.Stop, Price = BackupStopPrice(leg) });
                 ready.Add(leg);
             }
             if (jobs.Count == 0) return;
@@ -871,26 +805,26 @@ namespace strategyTesting
                 var failures = new List<string>();
                 foreach (PlaceJob j in jobs.Where(x => x.Leg == leg))
                 {
-                    if (j.Role == Role.TakeProfit) { if (j.Ref != null) leg.Tp = j.Ref; else failures.Add("take profit: " + j.Error); }
+                    if (j.Role == Role.TakeProfit) { if (j.Ref != null) leg.Tp = j.Ref; else failures.Add("backup take profit: " + j.Error); }
                     else { if (j.Ref != null) leg.Backup = j.Ref; else failures.Add("backup stop: " + j.Error); }
                 }
                 if (failures.Count == 0)
                 {
                     PlaceJob first = jobs.First(x => x.Leg == leg);
-                    Log($"{s.Def.Name} {leg.Name}: {first.Side} {first.Qty:G} {leg.Symbol.Name} take profit {TpPrice(s, leg)} and backup stop " +
-                        $"{BackupPrice(leg)} working.", StrategyLoggingLevel.Trading);
+                    Log($"{s.Tag} {leg.Name}: entry fill {Fmt(leg.EntryFill, "G10")}; {first.Side} {first.Qty:G} {leg.Symbol.Name} backup take profit {BackupTpPrice(leg)} " +
+                        $"and backup stop {BackupStopPrice(leg)} working (stop level {Fmt(Level(leg, -StopTicks), "G10")}).", StrategyLoggingLevel.Trading);
                     continue;
                 }
                 leg.ProtectFailures++;
                 leg.ProtectNextUtc = nowUtc.AddSeconds(ProtectRetrySeconds);
                 if (leg.ProtectFailures == 1 || leg.ProtectFailures % 12 == 0)
-                    Log($"{s.Def.Name} {leg.Name}: order refused ({string.Join("; ", failures)}). Retrying every {ProtectRetrySeconds}s; " +
-                        "the bar-close stop still applies.", StrategyLoggingLevel.Error);
+                    Log($"{s.Tag} {leg.Name}: order refused ({string.Join("; ", failures)}). Retrying every {ProtectRetrySeconds}s; " +
+                        "the tick-level stop still applies.", StrategyLoggingLevel.Error);
                 if (leg.ProtectFailures == 1) s.Notes.Add($"{leg.Name} refused: {string.Join("; ", failures)}");
             }
         }
 
-        // A TP / backup order that stops working without being cancelled by the strategy has filled
+        // A backup order that stops working without being cancelled by the strategy has filled
         // (or was rejected / cancelled elsewhere). Remembered so missing fill reports can be explained.
         private void TrackProtective(Straddle s, Leg leg, OrderRef r, DateTime nowUtc)
         {
@@ -900,87 +834,31 @@ namespace strategyTesting
             if (!r.Seen && (nowUtc - r.PlacedUtc).TotalSeconds < EntrySettleSeconds) return;
             r.Gone = true;
             if (leg.HasPos)
-                Log($"{s.Def.Name} {leg.Name} {r.Role} order {r.Id} is no longer working " +
+                Log($"{s.Tag} {leg.Name} {r.Role} order {r.Id} is no longer working " +
                     (r.Seen ? "(filled, or cancelled outside the strategy)" : "(never seen working: rejected?)") + ".",
                     r.Seen ? StrategyLoggingLevel.Trading : StrategyLoggingLevel.Error);
         }
 
         // ------------------------------------------------------------------
-        // 1-minute bars and the bar-close stop
+        // Strategy close orders (stop, breakeven, trail, flat time, failed entry, excess)
         // ------------------------------------------------------------------
 
-        private static DateTime FloorMinute(DateTime utc) =>
-            new DateTime(utc.Ticks - utc.Ticks % TimeSpan.TicksPerMinute, DateTimeKind.Utc);
-
-        // Closes the current bar once its minute is over (bars without trades are not created).
-        private void RollBar(Symbol symbol, DateTime nowUtc)
-        {
-            BarBuilder b = _bars[symbol.Id];
-            DateTime minute = FloorMinute(nowUtc);
-            if (b.StartUtc == minute) return;
-            if (b.HasTrade && b.StartUtc < minute)
-            {
-                b.LastClose = b.Close;
-                b.LastVolume = b.Volume;
-                b.LastCloseStartUtc = b.StartUtc;
-                b.Recent[b.StartUtc] = (b.High, b.Low);
-                while (b.Recent.Count > 0 && b.Recent.Keys.First() < minute.AddHours(-3)) b.Recent.Remove(b.Recent.Keys.First());
-                OnBarClose(symbol, b.StartUtc, b.Close);
-            }
-            b.StartUtc = minute;
-            b.HasTrade = false;
-            b.Volume = 0;
-            b.High = b.Low = double.NaN;
-        }
-
-        //   Long side:  a bar closing at or below entry - STOP ticks closes the long side at market.
-        //   Short side: a bar closing at or above entry + STOP ticks closes the short side at market.
-        //   The other side is untouched.
-        //   Breakeven: once the other side has stopped out, bars closing after that exit use
-        //   BREAKEVEN_TICKS (0 = at or beyond the entry) instead of STOP_TICKS (reason BREAKEVEN_STOP).
-        private void OnBarClose(Symbol symbol, DateTime barStartUtc, double close)
-        {
-            foreach (Straddle s in _open)
-            {
-                if (s.Closing != null || barStartUtc < FloorMinute(s.EnteredUtc)) continue;
-                foreach (Leg leg in s.Legs.Where(l => SameSymbol(l.Symbol, symbol)))
-                {
-                    if (leg.CloseReason != null || leg.Remaining * leg.Dir <= Eps || double.IsNaN(leg.BasePrice)) continue;
-                    bool tight = leg.TightStopTicks.HasValue && barStartUtc.AddMinutes(1) > leg.TightFromUtc;
-                    int stop = tight ? leg.TightStopTicks.Value : StopTicks;
-                    double ticks = (close - leg.BasePrice) * leg.Dir / leg.Symbol.TickSize;
-                    if (ticks > -stop + 1e-6) continue;
-
-                    leg.CloseReason = tight ? "BREAKEVEN_STOP" : "BAR_STOP";
-                    leg.CloseRefPrice = close;
-                    Log($"{s.Def.Name} {leg.Name} {(tight ? "BREAKEVEN STOP" : "BAR STOP")}: {leg.Symbol.Name} 1-minute bar {ToEastern(barStartUtc):HH:mm} closed at " +
-                        $"{close} = {-ticks:F0} ticks against the entry fill {Fmt(leg.BasePrice, "G10")} (stop {stop}). Closing {leg.Remaining:G} at market; " +
-                        "take profit cancelled, backup stop left working until flat.", StrategyLoggingLevel.Trading);
-                    CancelRef(leg.Tp, tight ? "breakeven stop" : "bar stop");
-                    ManageClose(s, leg, DateTime.UtcNow);
-                }
-            }
-        }
-
-        // ------------------------------------------------------------------
-        // Strategy close orders (bar stop, flat time, failed entry, excess)
-        // ------------------------------------------------------------------
-
-        private void BeginClosing(Straddle s, string reason, string detail, DateTime nowUtc)
+        private void BeginClosing(Straddle s, string reason, string detail)
         {
             s.Closing = reason;
-            Log($"{s.Def.Name} leg {reason}: {detail}. Cancelling its working orders and closing at market.", StrategyLoggingLevel.Trading);
+            Log($"{s.Tag} {reason}: {detail}. Cancelling its backup orders and closing at market.", StrategyLoggingLevel.Trading);
             foreach (Leg leg in s.Legs)
             {
                 CancelRef(leg.Tp, reason);
                 CancelRef(leg.Backup, reason);
-                if (leg.CloseReason == null) leg.CloseRefPrice = _bars[leg.Symbol.Id].LastPrice;
+                if (leg.CloseReason == null) leg.CloseRefPrice = LastPrice(leg.Symbol);
                 leg.CloseReason = leg.CloseReason ?? reason;
             }
-            if (reason == "FLAT_TIME") s.Notes.Add($"flat time {s.Def.Flat:hh\\:mm}");
+            if (reason == "FLAT_TIME") s.Notes.Add($"flat time {FlatText(s.Def.Flat)}");
         }
 
-        //   One close order working at a time, sized from what this side still holds.
+        //   One close order working at a time, sized from what this side still holds. It goes out at
+        //   once: the backup orders are far away and are cancelled when the side is flat.
         //   Gone without reducing the position = rejected: retry every 5 s, every 30 s after 12 in a row.
         private void ManageClose(Straddle s, Leg leg, DateTime nowUtc)
         {
@@ -990,7 +868,7 @@ namespace strategyTesting
                 if (!IsWorking(leg.Entry) && !IsWorking(leg.Close))
                 {
                     if (leg.CloseAttempts > 0)
-                        Log($"{s.Def.Name} {leg.Name}: flat after {leg.CloseAttempts} close order(s) ({leg.CloseReason}).", StrategyLoggingLevel.Trading);
+                        Log($"{s.Tag} {leg.Name}: flat after {leg.CloseAttempts} close order(s) ({leg.CloseReason}).", StrategyLoggingLevel.Trading);
                     leg.CloseReason = null;
                     leg.CloseAttempts = leg.CloseRejects = 0;
                     leg.Close = null;
@@ -1006,10 +884,6 @@ namespace strategyTesting
                 else leg.CloseRejects = 0;
                 leg.Close = null;
             }
-            // Let the cancels of this side's TP / backup land first, so they cannot fill with the close.
-            foreach (OrderRef r in new[] { leg.Tp, leg.Backup })
-                if (r != null && r.CancelUtc != DateTime.MinValue && IsWorking(r) && (nowUtc - r.CancelUtc).TotalMilliseconds < CancelWaitMs)
-                    return;
             if (nowUtc < leg.CloseNextUtc) return;
 
             // Never send more than the account holds in that direction (fills can go unreported).
@@ -1018,7 +892,7 @@ namespace strategyTesting
             if (qty < Eps)
             {
                 if (!leg.NoPositionLogged)
-                    Log($"{s.Def.Name} {leg.Name}: {Math.Abs(pos):G} to close but the account shows {actual:G} {leg.Symbol.Name}; " +
+                    Log($"{s.Tag} {leg.Name}: {Math.Abs(pos):G} to close but the account shows {actual:G} {leg.Symbol.Name}; " +
                         "waiting for the fills to be reported.", StrategyLoggingLevel.Error);
                 leg.NoPositionLogged = true;
                 leg.CloseNextUtc = nowUtc.AddSeconds(CloseRetrySeconds);
@@ -1033,17 +907,17 @@ namespace strategyTesting
             if (leg.Close != null)
             {
                 leg.Close.PosAtSend = pos;
-                Log($"{s.Def.Name} {leg.Name} close #{leg.CloseAttempts} ({leg.CloseReason}): {side} {qty:G} {leg.Symbol.Name} at market " +
+                Log($"{s.Tag} {leg.Name} close #{leg.CloseAttempts} ({leg.CloseReason}): {side} {qty:G} {leg.Symbol.Name} at market " +
                     $"(order {leg.Close.Id}).", StrategyLoggingLevel.Trading);
             }
             else
             {
                 leg.CloseRejects++;
-                Log($"{s.Def.Name} {leg.Name} close #{leg.CloseAttempts} ({leg.CloseReason}) REJECTED: {side} {qty:G} {leg.Symbol.Name}: " +
+                Log($"{s.Tag} {leg.Name} close #{leg.CloseAttempts} ({leg.CloseReason}) REJECTED: {side} {qty:G} {leg.Symbol.Name}: " +
                     $"{error} ({leg.CloseRejects} in a row).", StrategyLoggingLevel.Error);
             }
             if (rejectsBefore < CloseSlowAfterRejects && leg.CloseRejects >= CloseSlowAfterRejects)
-                Log($"{s.Def.Name} {leg.Name}: {CloseSlowAfterRejects} rejected closes in a row; retrying every {CloseSlowRetrySeconds}s.",
+                Log($"{s.Tag} {leg.Name}: {CloseSlowAfterRejects} rejected closes in a row; retrying every {CloseSlowRetrySeconds}s.",
                     StrategyLoggingLevel.Error);
             leg.CloseNextUtc = nowUtc.AddSeconds(leg.CloseRejects >= CloseSlowAfterRejects ? CloseSlowRetrySeconds : CloseRetrySeconds);
         }
@@ -1075,17 +949,17 @@ namespace strategyTesting
                 foreach (var (s, l) in legs.Where(x => x.l.HasPos)) ForceFlat(s, l, "account flat");
                 return;
             }
-            // One side's TP or backup order is gone and the account is short exactly that side's position.
+            // One side's backup order is gone and the account is short exactly that side's position.
             var gone = legs.Where(x => x.l.HasPos && (x.l.Tp?.Gone == true || x.l.Backup?.Gone == true)).ToList();
             foreach (var (s, l) in gone)
             {
-                if (Math.Abs(expected - actual - l.Remaining) < Eps) { ForceFlat(s, l, $"its {(l.Tp?.Gone == true ? "take profit" : "backup stop")} order is gone"); return; }
+                if (Math.Abs(expected - actual - l.Remaining) < Eps) { ForceFlat(s, l, $"its {(l.Tp?.Gone == true ? "backup take profit" : "backup stop")} order is gone"); return; }
             }
             if (!c.MismatchLogged)
             {
                 c.MismatchLogged = true;
                 Log($"{symbol.Name}: account position {actual:G} but the reported fills add up to {expected:G} " +
-                    $"({string.Join(", ", legs.Select(x => $"{x.s.Def.Name} {x.l.Name} {x.l.Remaining:G}"))}). Check the platform.",
+                    $"({string.Join(", ", legs.Select(x => $"{x.s.Tag} {x.l.Name} {x.l.Remaining:G}"))}). Check the platform.",
                     StrategyLoggingLevel.Error);
             }
         }
@@ -1095,33 +969,21 @@ namespace strategyTesting
             leg.ForcedFlat = true;
             leg.ForcedMark = leg.Tp?.Gone == true ? leg.Tp.Price
                 : leg.Backup?.Gone == true ? leg.Backup.Price
-                : leg.ExitFill;
+                : !double.IsNaN(leg.ExitFill) ? leg.ExitFill
+                : LastPrice(leg.Symbol);
             s.Notes.Add($"{leg.Name}: broker did not report the exit of {Math.Abs(leg.Pos):G} contract(s) ({why}); " +
                         $"P&L uses {Fmt(leg.ForcedMark, "G10")} for them");
-            Log($"{s.Def.Name} {leg.Name}: treating {Math.Abs(leg.Pos):G} {leg.Symbol.Name} as closed ({why}); " +
+            Log($"{s.Tag} {leg.Name}: treating {Math.Abs(leg.Pos):G} {leg.Symbol.Name} as closed ({why}); " +
                 "the broker did not report those exit fills.", StrategyLoggingLevel.Error);
-            OnSideExited(s, leg, leg.Tp?.Gone == true ? "TAKE_PROFIT" : leg.Backup?.Gone == true ? "BACKUP_STOP" : leg.CloseReason ?? "CLOSED");
+            OnSideExited(s, leg, leg.Tp?.Gone == true ? "BACKUP_TP" : leg.Backup?.Gone == true ? "BACKUP_STOP" : leg.CloseReason ?? "CLOSED");
         }
 
-        // A side went flat. If it lost (bar-close stop or backup stop), tighten the other side's
-        // bar-close stop to BREAKEVEN_TICKS from the next bar that closes after now. A take profit,
-        // flat time or any other exit leaves the other side alone, as does an other side that is
-        // already flat or already being closed (both sides out on the same bar close).
+        // A side went flat. Out by the backup stop (the strategy missed its stop): the other side
+        // becomes the winner, as after a STOP. Any other exit changes nothing.
         private void OnSideExited(Straddle s, Leg leg, string how)
         {
-            if (how != "BAR_STOP" && how != "BACKUP_STOP") return;
-            if (s.Closing != null) return;
-            foreach (Leg other in s.Legs.Where(l => l != leg))
-            {
-                if (!other.HasPos || other.CloseReason != null || other.TightStopTicks.HasValue) continue;
-                other.TightStopTicks = BreakevenTicks;
-                other.TightFromUtc = DateTime.UtcNow;
-                s.Notes.Add($"{other.Name} stop tightened to {BreakevenTicks}t after {leg.Name} {how}");
-                Log($"{s.Def.Name} {other.Name}: {leg.Name} exited by {how}; its bar-close stop moves from {StopTicks} to " +
-                    $"{BreakevenTicks} ticks against the entry fill {Fmt(other.BasePrice, "G10")} " +
-                    $"(level {Fmt(RoundTick(other.Symbol, other.BasePrice - other.Dir * BreakevenTicks * other.Symbol.TickSize), "G10")}), " +
-                    "from the next 1-minute bar close. TP and backup unchanged.", StrategyLoggingLevel.Trading);
-            }
+            if (how != "BACKUP_STOP" || s.Closing != null) return;
+            foreach (Leg other in s.Legs.Where(l => l != leg)) MakeWinner(s, other, $"{leg.Name} out by the backup stop");
         }
 
         // ------------------------------------------------------------------
@@ -1135,10 +997,10 @@ namespace strategyTesting
 
         private void Finish(Straddle s, string outcome)
         {
-            // Every working order of this leg is cancelled; other legs' orders are left alone.
+            // Every working order of this straddle is cancelled.
             foreach (Leg leg in s.Legs)
                 foreach (OrderRef r in new[] { leg.Entry, leg.Tp, leg.Backup, leg.Close })
-                    CancelRef(r, "leg finished");
+                    CancelRef(r, "straddle finished");
             _open.Remove(s);
 
             double gross = 0, fees = 0;
@@ -1153,19 +1015,23 @@ namespace strategyTesting
             double net = unknown ? double.NaN : gross - fees;
             if (!double.IsNaN(net)) _cumulativePnl += net;
 
-            Log($"{s.Def.Name} leg closed ({outcome}): " + string.Join(", ", s.Legs.Select(l =>
-                    $"{l.Name} {l.Side} {l.EntryQty:G} {l.Symbol.Name} price {Fmt(l.RefPrice, "G10")} fill {Fmt(l.EntryFill, "G10")} " +
+            // Next straddle of this session after the wait (none after the flat time).
+            DateTime nowUtc = DateTime.UtcNow;
+            if (s.Def.ActiveDay == s.DayEt) s.Def.NextEntryUtc = nowUtc.AddSeconds(WaitSeconds);
+            bool more = s.Def.ActiveDay == s.DayEt && s.Def.NextEntryUtc < s.Def.FlatUtc && !_stopping;
+
+            Log($"{s.Tag} closed ({outcome}): " + string.Join(", ", s.Legs.Select(l =>
+                    $"{l.Name} {l.Side} {l.EntryQty:G} {l.Symbol.Name} fill {Fmt(l.EntryFill, "G10")} " +
                     $"out {Fmt(l.ExitFill, "G10")} P&L {Fmt(LegGross(l))}{(l.ExitReason.Length > 0 ? " " + l.ExitReason : "")} " +
                     $"(MAE {Fmt(l.MaeTicks, "F0")}t, MFE {Fmt(l.MfeTicks, "F0")}t, " +
                     $"slippage entry {Fmt(l.EntrySlipTicks, "F1")}t exit {Fmt(l.ExitSlipTicks, "F1")}t)")) +
-                $". Gross {Fmt(unknown ? double.NaN : gross)}, fees {fees:F2}, net {Fmt(net)}, this run {_cumulativePnl:F2}.",
+                $". Gross {Fmt(unknown ? double.NaN : gross)}, fees {fees:F2}, net {Fmt(net)}, this run {_cumulativePnl:F2}. " +
+                (more ? $"Next straddle at {ToEastern(s.Def.NextEntryUtc):HH:mm:ss} ET." : "No more straddles this session."),
                 StrategyLoggingLevel.Trading);
 
             foreach (Leg leg in s.Legs.Where(l => l.EntryFailed))
                 s.Notes.Add($"{leg.Name} {leg.Symbol.Name} entry failed: {leg.FailNote}");
             if (unknown) s.Notes.Add("exit price unknown for a side; P&L unknown");
-            foreach (Leg leg in s.Legs.Where(l => l.EstimatedFeeFills > 0))
-                s.Notes.Add($"{leg.Name} fee estimated at ${leg.FeePerSide:F2}/side on {leg.EstimatedFeeFills} fill(s)");
             WriteRow(s, outcome, unknown ? double.NaN : gross, fees, net);
         }
 
@@ -1195,18 +1061,13 @@ namespace strategyTesting
                 if (_stopping) return;
                 try
                 {
-                    DateTime nowUtc = DateTime.UtcNow;
-                    RollBar(symbol, nowUtc);
-                    BarBuilder b = _bars[symbol.Id];
-                    b.Close = last.Price;
-                    b.LastPrice = last.Price;
-                    b.HasTrade = true;
-                    if (!double.IsNaN(last.Size) && last.Size > 0) b.Volume += last.Size;
-                    b.High = double.IsNaN(b.High) ? last.Price : Math.Max(b.High, last.Price);
-                    b.Low = double.IsNaN(b.Low) ? last.Price : Math.Min(b.Low, last.Price);
+                    _last[symbol.Id] = last.Price;
                     foreach (Straddle s in _open.ToList())
                         foreach (Leg leg in s.Legs.Where(l => SameSymbol(l.Symbol, symbol)))
+                        {
                             UpdateExcursion(leg, last.Price);
+                            CheckExit(s, leg, last.Price);
+                        }
                 }
                 catch (Exception ex) { Log("Price update error: " + ex, StrategyLoggingLevel.Error); }
             }
@@ -1229,39 +1090,37 @@ namespace strategyTesting
 
         private void HandleTrade(Trade trade)
         {
+            if (trade.OrderId != null && _orders.TryGetValue(trade.OrderId, out OrderRef r))
             {
-                if (trade.OrderId != null && _orders.TryGetValue(trade.OrderId, out OrderRef r))
+                if (!_open.Contains(r.Straddle))
                 {
-                    if (!_open.Contains(r.Straddle))
-                    {
-                        Log($"{r.Straddle.Def.Name} {r.Leg.Name}: fill after the leg was finished: {trade.Side} {trade.Quantity} " +
-                            $"{trade.Symbol?.Name} @ {trade.Price} (order {trade.OrderId}). Check the platform.", StrategyLoggingLevel.Error);
-                        return;
-                    }
-                    ApplyFill(r.Straddle, r.Leg, r, trade.Side, trade.Quantity, trade.Price, trade.DateTime, PnlNumber(trade, "Fee"), false);
+                    Log($"{r.Straddle.Tag} {r.Leg.Name}: fill after the straddle was finished: {trade.Side} {trade.Quantity} " +
+                        $"{trade.Symbol?.Name} @ {trade.Price} (order {trade.OrderId}). Check the platform.", StrategyLoggingLevel.Error);
                     return;
                 }
-
-                // Unknown order id: an entry still filling on that side, else the oldest open side it reduces.
-                var legs = _open.SelectMany(s => s.Legs.Select(l => (s, l))).Where(x => SameSymbol(x.l.Symbol, trade.Symbol)).ToList();
-                var match = legs.FirstOrDefault(x => trade.Side == x.l.Side && IsWorking(x.l.Entry) && x.l.EntryQty < x.l.Qty - Eps);
-                if (match.l == null)
-                    match = legs.FirstOrDefault(x => x.l.HasPos && (trade.Side == Side.Buy ? -1 : 1) * Math.Sign(x.l.Remaining) > 0);
-                if (match.l == null)
-                {
-                    if (IsOurSymbol(trade.Symbol))
-                        Log($"Unmatched execution on {trade.Symbol?.Name}: {trade.Side} {trade.Quantity} @ {trade.Price} (order {trade.OrderId}).",
-                            StrategyLoggingLevel.Error);
-                    return;
-                }
-                Log($"Execution on {trade.Symbol?.Name} with unknown order {trade.OrderId}; assigned to the {match.s.Def.Name} {match.l.Name} side.",
-                    StrategyLoggingLevel.Error);
-                OrderRef guess = trade.Side == match.l.Side && IsWorking(match.l.Entry) ? match.l.Entry : null;
-                ApplyFill(match.s, match.l, guess, trade.Side, trade.Quantity, trade.Price, trade.DateTime, PnlNumber(trade, "Fee"), false);
+                ApplyFill(r.Straddle, r.Leg, r, trade.Side, trade.Quantity, trade.Price, trade.DateTime, false);
+                return;
             }
+
+            // Unknown order id: an entry still filling on that side, else the oldest open side it reduces.
+            var legs = _open.SelectMany(s => s.Legs.Select(l => (s, l))).Where(x => SameSymbol(x.l.Symbol, trade.Symbol)).ToList();
+            var match = legs.FirstOrDefault(x => trade.Side == x.l.Side && IsWorking(x.l.Entry) && x.l.EntryQty < x.l.Qty - Eps);
+            if (match.l == null)
+                match = legs.FirstOrDefault(x => x.l.HasPos && (trade.Side == Side.Buy ? -1 : 1) * Math.Sign(x.l.Remaining) > 0);
+            if (match.l == null)
+            {
+                if (IsOurSymbol(trade.Symbol))
+                    Log($"Unmatched execution on {trade.Symbol?.Name}: {trade.Side} {trade.Quantity} @ {trade.Price} (order {trade.OrderId}).",
+                        StrategyLoggingLevel.Error);
+                return;
+            }
+            Log($"Execution on {trade.Symbol?.Name} with unknown order {trade.OrderId}; assigned to the {match.s.Tag} {match.l.Name} side.",
+                StrategyLoggingLevel.Error);
+            OrderRef guess = trade.Side == match.l.Side && IsWorking(match.l.Entry) ? match.l.Entry : null;
+            ApplyFill(match.s, match.l, guess, trade.Side, trade.Quantity, trade.Price, trade.DateTime, false);
         }
 
-        private void ApplyFill(Straddle s, Leg leg, OrderRef r, Side side, double qty, double price, DateTime timeUtc, double fee, bool synthetic)
+        private void ApplyFill(Straddle s, Leg leg, OrderRef r, Side side, double qty, double price, DateTime timeUtc, bool synthetic)
         {
             double signed = side == Side.Buy ? qty : -qty;
             bool isEntry = r != null && r.Role == Role.Entry;
@@ -1278,10 +1137,12 @@ namespace strategyTesting
                 if (leg.FirstEntryEt == DateTime.MinValue) leg.FirstEntryEt = et;
                 UpdateExcursion(leg, price);
                 if (!synthetic)
-                    Log($"{s.Def.Name} {leg.Name} entry fill: {side} {qty:G} {leg.Symbol.Name} @ {price}.", StrategyLoggingLevel.Trading);
-                // Fully filled: wake the fast loop to place the TP / backup now. Not placed from here,
+                    Log($"{s.Tag} {leg.Name} entry fill: {side} {qty:G} {leg.Symbol.Name} @ {price}.", StrategyLoggingLevel.Trading);
+                // Fully filled: wake the fast loop to place the backup orders now. Not placed from here,
                 // because this runs inside the platform's fill event.
                 if (leg.EntryQty >= leg.Qty - Eps) _wake.Set();
+                // The stop is live from the first fill: check the latest print against the new average.
+                if (_last.TryGetValue(leg.Symbol.Id, out double lastPrice)) CheckExit(s, leg, lastPrice);
             }
             else
             {
@@ -1289,10 +1150,10 @@ namespace strategyTesting
                 leg.ExitNotional += price * qty;
                 if (leg.FirstExitEt == DateTime.MinValue) leg.FirstExitEt = et;
                 string reason = r == null ? "CLOSED"
-                    : r.Role == Role.TakeProfit ? "TAKE_PROFIT"
+                    : r.Role == Role.TakeProfit ? "BACKUP_TP"
                     : r.Role == Role.Backup ? "BACKUP_STOP"
                     : r.Reason ?? "CLOSED";
-                // Exit slippage vs the price that triggered this exit (not for an excess close).
+                // Exit slippage vs the level that triggered this exit (not for an excess close).
                 double exitRef = r == null || r.Reason == "EXCESS" ? double.NaN
                     : r.Role == Role.TakeProfit || r.Role == Role.Backup ? r.Price
                     : leg.CloseRefPrice;
@@ -1303,10 +1164,9 @@ namespace strategyTesting
                 }
                 if (leg.ExitReason.Length == 0) leg.ExitReason = reason;
                 else if (!leg.ExitReason.Split('+').Contains(reason)) leg.ExitReason += "+" + reason;
-                Log($"{s.Def.Name} {leg.Name} exit fill ({reason}): {side} {qty:G} {leg.Symbol.Name} @ {price}.", StrategyLoggingLevel.Trading);
+                Log($"{s.Tag} {leg.Name} exit fill ({reason}): {side} {qty:G} {leg.Symbol.Name} @ {price}.", StrategyLoggingLevel.Trading);
 
-                // Side now flat: cancel its TP / backup stop at once rather than on the next timer step,
-                // so the backup (which price is moving toward on a stop exit) can't fill in that gap.
+                // Side now flat: cancel its backup orders at once rather than on the next step.
                 // The side-closed check in Manage stays as the fallback.
                 if (!leg.HasPos)
                 {
@@ -1316,12 +1176,8 @@ namespace strategyTesting
                 }
             }
 
-            if (!double.IsNaN(fee) && Math.Abs(fee) > Eps) leg.Fees += Math.Abs(fee);
-            else
-            {
-                leg.Fees += qty * leg.FeePerSide;
-                leg.EstimatedFeeFills++;
-            }
+            // P&L fees: the input rate per contract per fill (broker-reported fees are not used).
+            leg.Fees += qty * leg.FeePerSide;
         }
 
         // ------------------------------------------------------------------
@@ -1360,6 +1216,7 @@ namespace strategyTesting
             if (jobs.Count == 0) return;
             foreach (PlaceJob j in jobs)
             {
+                string role = j.Role == Role.Close ? j.Reason : j.Role == Role.TakeProfit ? "BACKUPTP" : j.Role == Role.Backup ? "BACKUPSTOP" : "ENTRY";
                 var p = new PlaceOrderRequestParameters
                 {
                     Symbol = j.Leg.Symbol,
@@ -1368,7 +1225,7 @@ namespace strategyTesting
                     Quantity = j.Qty,
                     OrderTypeId = j.Type,
                     TimeInForce = TimeInForce.Day,
-                    Comment = $"STR{j.S.Def.Name.Replace(":", "")}_{j.Leg.Name}_{(j.Role == Role.Close ? j.Reason : j.Role.ToString().ToUpperInvariant())}"
+                    Comment = $"STR{j.S.Def.Name.Replace(":", "")}N{j.S.N}_{j.Leg.Name}_{role}"
                 };
                 if (j.Type == OrderType.Limit) p.Price = j.Price;
                 if (j.Type == OrderType.Stop) p.TriggerPrice = j.Price;
@@ -1432,7 +1289,7 @@ namespace strategyTesting
             r.CancelUtc = DateTime.UtcNow;
             TradingOperationResult result = Core.Instance.CancelOrder((IOrder)o);
             if (result.Status != TradingOperationResultStatus.Success)
-                Log($"Cancel failed ({reason}): {r.Straddle.Def.Name} {r.Leg.Name} {r.Role} order {r.Id}: {result.Message}", StrategyLoggingLevel.Error);
+                Log($"Cancel failed ({reason}): {r.Straddle.Tag} {r.Leg.Name} {r.Role} order {r.Id}: {result.Message}", StrategyLoggingLevel.Error);
         }
 
         // Net position on the account for a symbol: + long, - short.
@@ -1505,11 +1362,11 @@ namespace strategyTesting
         // ------------------------------------------------------------------
 
         private const int CsvColumnsPerSide = 14;
-        // Slippage in ticks, + = worse than the reference. Entry: fill vs entry price. Exit: fill vs the
-        // TP / backup order price, or the price that triggered the strategy close (bar close,
-        // last price at flat time). slippage_usd = both sides' entry + exit slippage in dollars.
+        // Slippage in ticks, + = worse than the reference. Entry: fill vs the last price when the entry
+        // was sent. Exit: fill vs the trigger level (stop, entry, trail level; last price at flat time)
+        // or the backup order price. slippage_usd = both sides' entry + exit slippage in dollars.
         private const string CsvHeader =
-            "date,leg,outcome,detail,entry_time,tp_ticks,micro_volume_1m,mini_volume_1m,range_ticks," +
+            "date,session,straddle,outcome,detail,entry_time," +
             "micro_symbol,micro_side,micro_qty,micro_entry_price,micro_fill,micro_exit,micro_exit_reason,micro_pnl," +
             "micro_mae_ticks,micro_mfe_ticks,micro_fill_time,micro_exit_time,micro_entry_slip_ticks,micro_exit_slip_ticks," +
             "mini_symbol,mini_side,mini_qty,mini_entry_price,mini_fill,mini_exit,mini_exit_reason,mini_pnl," +
@@ -1528,13 +1385,10 @@ namespace strategyTesting
             {
                 s.DayEt.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
                 s.Def.Name,
+                s.N.ToString(CultureInfo.InvariantCulture),
                 outcome,
                 CsvText(string.Join("; ", s.Notes.Distinct())),
-                s.EnteredEt.ToString("HH:mm:ss", CultureInfo.InvariantCulture),
-                s.Def.TpTicks.ToString(CultureInfo.InvariantCulture),
-                Csv(s.MicroVolume, "G"),
-                Csv(s.MiniVolume, "G"),
-                Csv(s.RangeTicks, "F0")
+                s.EnteredEt.ToString("HH:mm:ss", CultureInfo.InvariantCulture)
             };
             foreach (string name in new[] { "MICRO", "MINI" })
             {
@@ -1562,20 +1416,17 @@ namespace strategyTesting
             AppendCsv(v);
         }
 
-        // A row for an entry time that did not produce a straddle: no side data, just the reason.
-        private void WriteSkipRow(SlotDef def, string outcome, string detail, DateTime nowEt, Filters f)
+        // A row for a session start or straddle that did not trade: no side data, just the reason.
+        private void WriteSkipRow(SessionDef def, int n, string outcome, string detail, DateTime nowEt)
         {
             var v = new List<string>
             {
                 nowEt.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
                 def.Name,
+                n > 0 ? n.ToString(CultureInfo.InvariantCulture) : "",
                 outcome,
                 CsvText(detail),
-                nowEt.ToString("HH:mm:ss", CultureInfo.InvariantCulture),
-                def.TpTicks.ToString(CultureInfo.InvariantCulture),
-                Csv(f?.MicroVolume, "G"),
-                Csv(f?.MiniVolume, "G"),
-                Csv(f?.RangeTicks, "F0")
+                nowEt.ToString("HH:mm:ss", CultureInfo.InvariantCulture)
             };
             v.AddRange(Enumerable.Repeat("", 2 * CsvColumnsPerSide + 4));   // both sides, then gross / fees / slippage / net
             v.Add(Csv(_cumulativePnl));
@@ -1600,19 +1451,6 @@ namespace strategyTesting
                     Path.GetFileNameWithoutExtension(path) + "-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".csv"));
             }
             File.AppendAllText(path, header + Environment.NewLine);
-        }
-
-        // Broker fee members may be plain numbers or PnL items with a Value; NaN if unavailable.
-        private static double PnlNumber(object o, string name)
-        {
-            try
-            {
-                object v = o?.GetType().GetProperty(name)?.GetValue(o);
-                if (v == null) return double.NaN;
-                object inner = v.GetType().GetProperty("Value")?.GetValue(v);
-                return Convert.ToDouble(inner ?? v, CultureInfo.InvariantCulture);
-            }
-            catch { return double.NaN; }
         }
 
         private static string Csv(double? value, string format = "F2")
@@ -1657,13 +1495,13 @@ namespace strategyTesting
                    && value >= TimeSpan.Zero && value < TimeSpan.FromDays(1);
         }
 
-        // Evening legs (18:00+) trade Sunday-Thursday (the Globex session opening at 18:00);
-        // every other leg Monday-Friday.
-        private static bool IsTradingDay(DateTime dateEt, TimeSpan entry)
+        // Evening sessions (18:00+) trade Sunday-Thursday (the Globex session opening at 18:00);
+        // every other session Monday-Friday.
+        private static bool IsTradingDay(DateTime dateEt, TimeSpan start)
         {
             if (dateEt == DateTime.MinValue) return false;
             DayOfWeek d = dateEt.DayOfWeek;
-            return entry >= EveningFrom
+            return start >= EveningFrom
                 ? d != DayOfWeek.Friday && d != DayOfWeek.Saturday
                 : d != DayOfWeek.Saturday && d != DayOfWeek.Sunday;
         }
