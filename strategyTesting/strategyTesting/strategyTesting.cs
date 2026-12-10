@@ -42,7 +42,7 @@ namespace strategyTesting
     /// closes). Entry price = the 1-minute bar close at the entry time, i.e. the last trade before
     /// it. TP and stops are measured from the actual entry fill (entry price until it is known):
     ///   - Take profit: broker LIMIT order at entry +/- TP ticks.
-    ///   - Stop: strategy-managed. When a 1-minute bar closes 40+ ticks against the entry, that
+    ///   - Stop: strategy-managed. When a 1-minute bar closes 20+ ticks against the entry, that
     ///     side alone is closed with a MARKET order (its TP is cancelled first). The other side
     ///     is untouched. Rejected closes are retried every 5 s (every 30 s after 12 rejects).
     ///   - Backup stop: broker STOP order at entry -/+ 175 ticks, placed with the TP. It sits on the
@@ -94,7 +94,7 @@ namespace strategyTesting
 
 
         [InputParameter("Stop - 1-minute bar close (ticks, STOP_TICKS)", 9, 1, 100000, 1, 0)]
-        public int StopTicks = 40;
+        public int StopTicks = 20;
 
         [InputParameter("Take profit, legs 09:30-16:00 (ticks, TP_TICKS_MORNING)", 10, 1, 100000, 1, 0)]
         public int TpTicksMorning = 85;
@@ -302,7 +302,7 @@ namespace strategyTesting
         {
             Name = "strategyTesting";
             Description = "Straddle: long micro / short mini at each entry time (default 01:01, 02:01, 09:30, 10:00, 19:01, 23:01 ET), " +
-                          "broker TP limit, 175-tick broker backup stop (exit if the strategy fails), 40-tick stop on 1-minute bar closes, " +
+                          "broker TP limit, 175-tick broker backup stop (exit if the strategy fails), 20-tick stop on 1-minute bar closes, " +
                           "flat at each leg's flat time, optional minimum 1-minute volume before entry (default 19:01 >= 497).";
         }
 
