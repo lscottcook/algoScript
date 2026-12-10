@@ -14,7 +14,6 @@ namespace strategyTesting
     /// Micro / mini straddle, independent legs per day (ET). Defaults:
     ///   09:30 leg: enter 09:30:00, flat 10:15, TP 85 ticks
     ///   10:00 leg: enter 10:00:00, flat 10:15, TP 85 ticks
-    ///   01:01 leg: enter 01:01:00, flat 02:00, TP 100 ticks
     ///   02:01 leg: enter 02:01:00, flat 03:00, TP 100 ticks
     ///   19:01 leg: enter 19:01:00, flat 20:00, TP 100 ticks, skipped if the minute before entry
     ///              traded under 497 contracts (volume filter, see below)
@@ -85,12 +84,12 @@ namespace strategyTesting
         public int Direction = 0;
 
         [InputParameter("Entry times (ET, comma separated)", 7)]
-        public string EntryTimesText = "09:30, 10:00, 01:01, 02:01, 19:01, 23:01";
+        public string EntryTimesText = "09:30, 10:00, 02:01, 19:01, 23:01";
 
 
         // Label kept as before so saved settings still load (00:00 = midnight).
         [InputParameter("Flat times (ET, same order as entry times)", 8)]
-        public string FlatTimesText = "10:15, 10:15, 02:00, 03:00, 20:00, 00:00";
+        public string FlatTimesText = "10:15, 10:15, 03:00, 20:00, 00:00";
 
 
         [InputParameter("Stop - 1-minute bar close (ticks, STOP_TICKS)", 9, 1, 100000, 1, 0)]
@@ -238,7 +237,7 @@ namespace strategyTesting
         // A daily leg definition: entry time, flat time, take profit.
         private sealed class SlotDef
         {
-            public string Name;          // "09:30", "10:00", "01:01", "02:01"
+            public string Name;          // "09:30", "10:00", "02:01", "19:01", "23:01"
             public TimeSpan Entry, Flat;
             public int TpTicks;
             public double MinVolume = double.NaN;             // NaN = no volume filter
@@ -301,7 +300,7 @@ namespace strategyTesting
         public strategyTesting()
         {
             Name = "strategyTesting";
-            Description = "Straddle: long micro / short mini at each entry time (default 01:01, 02:01, 09:30, 10:00, 19:01, 23:01 ET), " +
+            Description = "Straddle: long micro / short mini at each entry time (default 19:01, 23:01, 02:01, 09:30, 10:00 ET), " +
                           "broker TP limit, 175-tick broker backup stop (exit if the strategy fails), 20-tick stop on 1-minute bar closes, " +
                           "flat at each leg's flat time, optional minimum 1-minute volume before entry (default 19:01 >= 497).";
         }
