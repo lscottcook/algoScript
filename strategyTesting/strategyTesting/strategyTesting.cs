@@ -140,6 +140,11 @@ namespace strategyTesting
         [InputParameter("Account stop loss: no new straddles at balance - Starting Balance <= -this ($, 0 = off)", 22, 0, 10000000, 1, 0)]
         public double AccountStopLoss = 600;
 
+        // Account take profit: no new straddle opens once the account balance is this many dollars or
+        // more above Starting Balance. Open straddles are managed as usual. 0 = off.
+        [InputParameter("Account take profit: no new straddles at balance - Starting Balance >= this ($, 0 = off)", 24, 0, 10000000, 1, 0)]
+        public double AccountTakeProfit = 100;
+
         // ------------------------------------------------------------------
         // Constants
         // ------------------------------------------------------------------
@@ -381,10 +386,14 @@ namespace strategyTesting
                 $"Tick value: {MicroSymbol.Name} ${TickValue(MicroSymbol):F2}, {MiniSymbol.Name} ${TickValue(MiniSymbol):F2}. Log: {_csvPath}. " +
                 (AccountStopLoss <= 0 ? "Account stop loss off." :
                     $"Account stop loss: no new straddles at {StartingBalance - AccountStopLoss:F2} or below " +
-                    $"(Starting Balance {StartingBalance:F2} - {AccountStopLoss:F2}); balance now {CurrentAccount.Balance:F2}."),
+                    $"(Starting Balance {StartingBalance:F2} - {AccountStopLoss:F2}). ") +
+                (AccountTakeProfit <= 0 ? "Account take profit off. " :
+                    $"Account take profit: no new straddles at {StartingBalance + AccountTakeProfit:F2} or above " +
+                    $"(Starting Balance {StartingBalance:F2} + {AccountTakeProfit:F2}). ") +
+                $"Balance now {CurrentAccount.Balance:F2}.",
                 StrategyLoggingLevel.Info);
-            if (AccountStopLoss > 0 && StartingBalance <= 0)
-                Log("Account stop loss is OFF: Starting Balance is not set.", StrategyLoggingLevel.Error);
+            if ((AccountStopLoss > 0 || AccountTakeProfit > 0) && StartingBalance <= 0)
+                Log("Account stop loss and take profit are OFF: Starting Balance is not set.", StrategyLoggingLevel.Error);
         }
 
         private bool BuildSlots(out string error)
@@ -638,6 +647,11 @@ namespace strategyTesting
                     skip = "account stop loss: " + accountText;
                     outcome = "ACCOUNT_STOP";
                 }
+                else if (AccountTargetHit(out string targetText))
+                {
+                    skip = "account take profit: " + targetText;
+                    outcome = "ACCOUNT_TP";
+                }
                 else if (!double.IsNaN(d.MinVolume) && double.IsNaN(filterVolume))
                 {
                     skip = $"volume filter: {VolumeSymbol.Name} volume {window} not measured (strategy not running for the whole minute)";
@@ -664,7 +678,7 @@ namespace strategyTesting
                 if (skip != null)
                 {
                     Log($"{d.Name} leg {outcome} at {nowEt:HH:mm:ss}: {skip}. {filterText}.",
-                        outcome == "LOW_VOLUME" || outcome == "LOW_RANGE" || outcome == "ACCOUNT_STOP" ? StrategyLoggingLevel.Trading : StrategyLoggingLevel.Error);
+                        outcome == "LOW_VOLUME" || outcome == "LOW_RANGE" || outcome == "ACCOUNT_STOP" || outcome == "ACCOUNT_TP" ? StrategyLoggingLevel.Trading : StrategyLoggingLevel.Error);
                     WriteSkipRow(d, outcome, skip, nowEt, f);
                     continue;
                 }
@@ -682,6 +696,18 @@ namespace strategyTesting
             double change = balance - StartingBalance;
             text = $"balance {balance:F2} is {change:F2} vs Starting Balance {StartingBalance:F2} (limit -{AccountStopLoss:F2})";
             return change <= -AccountStopLoss + Eps;
+        }
+
+        // True when the account balance is AccountTakeProfit or more above Starting Balance.
+        private bool AccountTargetHit(out string text)
+        {
+            text = "";
+            if (AccountTakeProfit <= 0 || StartingBalance <= 0 || CurrentAccount == null) return false;
+            double balance = CurrentAccount.Balance;
+            if (double.IsNaN(balance) || balance <= 0) return false;
+            double change = balance - StartingBalance;
+            text = $"balance {balance:F2} is +{change:F2} vs Starting Balance {StartingBalance:F2} (target +{AccountTakeProfit:F2})";
+            return change >= AccountTakeProfit - Eps;
         }
 
         private sealed class Filters
