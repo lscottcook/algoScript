@@ -10,7 +10,7 @@
     <RootNamespace>strategyTesting</RootNamespace>
     <StartAction>Program</StartAction>
     <StartProgram>C:\Quantower\TradingPlatform\v1.147.14\Console.StarterNew.exe</StartProgram>
-    <StartArguments>--address 127.0.0.1 --port 58095</StartArguments>
+    <StartArguments>--address 127.0.0.1 --port 60974</StartArguments>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|AnyCPU'">
     <OutputPath>C:\Quantower\TradingPlatform\v1.147.14\..\..\Settings\Scripts\Strategies\strategyTesting</OutputPath>
